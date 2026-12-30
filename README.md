@@ -7,11 +7,13 @@ Inspired by Granola, with the same interface package (`pkg/macui`) as [Lancet](h
 ![Recor Workspace](docs/screenshots/01-recor-notes.png)
 
 - **No bot in the call.** Recor records your microphone (`Me`) and the Mac's sound (`Other`) side by side.
-- **Transcribed on the Mac.** [TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) by Telegram, ported to Blood in `pkg/tinyasr`, writes sentences while people talk. TinyLID detects the language: it expects your Mac's languages, and picks another installed one only when it is near certain. When your Mac lists several (English and Dutch, say), every sentence is read by each of their models and the most confident reading stays, so people can switch languages in one call. Very short remarks in the other language are where it still goes wrong. Settings → TinyASR → Advanced → Mixed languages turns this off.
+- **Transcribed on the Mac.** [TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) by Telegram, ported to Blood in `pkg/tinyasr`, writes sentences while people talk. TinyLID detects the language: it expects your Mac's languages, and picks another installed one only when it is near certain. When your Mac lists several (English and Dutch, say), Auto listens in all of them during warm-up; once one language clearly dominates (≥ 70% of speech time after 15 s of speech), Recor decodes only that language unless TinyLID's odds signal a sustained switch, cutting decode time while still following genuine language changes. Very short remarks in another language are where it can still go wrong; explicit `--lang` (or Settings / the dock language button) locks a single language and skips language detection entirely. Settings → TinyASR → Advanced → Mixed languages turns per-sentence switching off.
+- **Echo reduction.** Acoustic bleed from speakers (`Other`) into the microphone (`Me`) is checked per finished microphone segment using 10 ms RMS envelope correlation against aligned system audio; segments that closely track delayed, louder system audio across every sub-window are skipped during transcription without touching the saved audio, while short replies, clean microphone speech and double-talk are kept. For existing notes or partial overlap, `recor notes show <id> --deduplicate` hides likely echo duplicates in output only without altering the saved note.
+- **Local vocabulary.** Configure names, companies and technical terms in Settings → TinyASR → Advanced or via `recor vocab add` (empty by default; nothing built in). Recor biases beam search toward configured terms with partial-match rollback and applies conservative near-match/casing correction after decoding, preserving the original ASR wording in `raw_text` (viewable with `--json` or `--raw`) and leaving ordinary words alone. Very close acoustic homophones that collide with ordinary words (for example `Meppel` vs `Metal`) may still not be rewritten.
 - **A recording isn't lost.** Audio is written to disk four times a second. After a crash, a quit or a missing model, Recor finishes the transcript at the next launch. When the disk is full it keeps the audio in memory and keeps trying.
-- **The audio stays.** Every recording is kept as one M4A file (a WAV if macOS can't compress it), about 32 MB an hour for a call, with you more to the left and the others more to the right. `Audio` next to the note's title shows it in Finder. Deleting a note deletes its audio.
+- **The audio stays.** Every recording is kept as one M4A file (a WAV if macOS can't compress it), about 32 MB an hour for a call, with you more to the left and the others more to the right. `Audio` next to the note's title shows it in Finder, and `recor notes clip` extracts a playable PCM WAV excerpt by transcript timestamp without printing audio bytes. Deleting a note deletes its audio.
 - **Takes files too.** Drop audio or video files on the window, or run `recor import`: each becomes a new note with its transcript. WAV, M4A, MP3, FLAC, AIFF, CAF, Ogg and Opus (WhatsApp voice messages), and the sound of MP4 and MOV. WebM isn't supported. Nobody is named in the transcript, because one file has all voices together. The file itself stays where it is.
-- **Notices calls.** When Zoom, Teams, FaceTime, Slack, Discord, Webex, WhatsApp or a browser uses the microphone, a pill below the menu-bar icon offers to record. Dictation tools and other recorders don't trigger it.
+- **Notices calls.** When Zoom, Teams, FaceTime, Slack, Discord, Webex, WhatsApp or a browser uses the microphone, a pill below the menu-bar icon offers to record. When Screen Recording permission is already granted, Recor reads the meeting window title locally (stripping browser noise) instead of falling back to generic titles like "Call in Google Chrome", never replacing a title you wrote. Dictation tools and other recorders don't trigger it.
 - **Notes stay yours to write.** Type during the call; with an AI model connected, `Enhance` combines your notes with the transcript, and `Ask Recor` (`⌘J`) answers from all meetings. Without one there are no enhanced notes, and `Ask Recor` quotes lines that match your question. Choose OpenAI, Ollama or another compatible service in Settings; your notes and transcript are then sent there, and only there. Each service keeps its own key.
 - **Works from the command line**, for people and coding agents. Every command takes `--json`.
 
@@ -70,15 +72,24 @@ recor import memo.opus --title "Memo" --lang nl
 recor transcribe call.mp3 --json        # only the text, no note; detects the language
 recor transcribe call.wav --lang en --beam 1
 
-recor notes list
+recor notes list [--today]              # list notes, or only today's (local date)
+recor notes latest [--deduplicate]      # show the most recent note
+recor notes show <id> [--deduplicate] [--raw]
 recor notes search "margin floor"
-recor notes export <note-id>
-recor notes audio <note-id>             # where its audio files are
+recor notes search "Veldhoven" --fuzzy  # ranked fuzzy matches with snippets and timestamps
+recor notes export <id> [--deduplicate]
+recor notes audio <id>                  # where its audio files are
+recor notes clip <id> --from 07:05 --duration 20 --output clip.wav
+recor notes clip <id> --from 07:05 --to 07:25 --output clip.wav --json
 recor enhance <note-id> --template customer
 recor ask "What is the margin floor?"
 
 recor models list
 recor models download fr-de             # brings voice and language detection along
+recor config set language nl            # lock default language (or auto)
+recor vocab add "Nordveld Systems"      # local names/terms for beam biasing & safe correction
+recor vocab list | remove "<term>" | clear
+recor notes clip --help                 # --help works on any command or subcommand
 ```
 
 Notes are JSON files in `~/.config/recor/notes`, their audio M4A files in `~/.config/recor/audio`, and unfinished recordings WAV files in `~/.config/recor/recordings`. `RECOR_HOME` moves all of it, which is how the tests and screenshots avoid your notes: `RECOR_HOME=$(mktemp -d) recor self-shot docs/screenshots`.

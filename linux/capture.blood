@@ -34,6 +34,8 @@ pub fn capture_request(req: CliReq) -> (u8,str) needs { std.sys.Process, std.sys
     let audio = audio_dir(home)
     let pending = "$dir/pending.json"
     if req.sub=="start" {
+        let why_lang = validate_lang_arg(home, req.lang)
+        if !why_lang.is_empty() { return err_out(why_lang, json) }
         let source = std.sys.Env.var("RECOR_SOURCE") ?? ""
         let args: Vec<str> = ["--user","--quiet","--collect","--unit=recor-blood-capture","--property=UMask=0077","--property=KillSignal=SIGINT","--property=Type=exec","--setenv=LD_LIBRARY_PATH","--",std.sys.Env.var("RECOR_FFMPEG") ?? "/usr/bin/ffmpeg","-nostdin","-loglevel","error","-n"]
         if source.starts_with("pulse:") || source.starts_with("alsa:") {

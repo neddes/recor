@@ -38,7 +38,7 @@ priv fn fetch_model(url: str, dest: str, kind: ModelKind) -> str needs { std.sys
     let part = "$dest.${std.perf.now_ns()}.part"
     if !fetch_gz(url, part) { return "couldn't download $url" }
     if !model_works(part, kind) {
-        let _ = macui.try_remove_file(part)
+        let _ = try_remove_file(part)
         return "the download of $url is damaged"
     }
     if move_file(part, dest) { "" } else { "can't write $dest" }

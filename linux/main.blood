@@ -4,20 +4,6 @@ namespace recor
 pub struct HotkeyBinding { pub key_code: i32 = -1, pub modifiers: u32 = 0 }
 
 @derive(std.Json)
-pub struct CliReq {
-    pub cmd: str = ""
-    pub sub: str = ""
-    pub arg1: str = ""
-    pub arg2: str = ""
-    pub lang: str = ""
-    pub template: str = ""
-    pub title: str = ""
-    pub beam: u32 = 4
-    pub json_out: bool = false
-    pub no_wait: bool = false
-}
-
-@derive(std.Json)
 priv struct TranscribeReply {
     pub ok: bool = true
     pub language: str = ""
@@ -28,12 +14,6 @@ priv struct TranscribeReply {
     pub rtf: f64 = 0.0
     pub text: str = ""
     pub segments: Vec<tinyasr.SegmentResult> = []
-}
-
-@derive(std.Json)
-priv struct ErrorReply {
-    pub ok: bool = false
-    pub error: str = ""
 }
 
 @derive(std.Json)
@@ -96,69 +76,21 @@ priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
     0
 }
 
-priv struct Invalid { why: str }
-
-priv fn parse_cli(args: [str]) -> CliReq fails { Invalid } {
-    let cmd = args[0]
-    let req = CliReq { cmd: cmd.clone() }
-    let pos: Vec<str> = []
-    let i: u64 = 1
-    while i < args.len() {
-        let a = args[i]
-        i += 1
-        if a == "--json" { req.json_out = true
-            continue
-        }
-        if !a.starts_with("-") { pos.push(a.clone())
-            continue
-        }
-        let audio = cmd=="import" || cmd=="transcribe"
-        let allowed = (a=="--lang" && (audio || cmd=="record")) ||
-            (a=="--beam" && audio) || (a=="--title" && cmd=="import") ||
-            (a=="--note" && cmd=="ask") || (a=="--template" && cmd=="enhance")
-        if !allowed { fail Invalid { why:"unsupported option $a for $cmd" } }
-        if i>=args.len() || args[i].starts_with("--") || args[i].trim().is_empty() {
-            fail Invalid { why:"missing value for $a" }
-        }
-        let v = args[i]
-        i += 1
-        if a=="--lang" { req.lang = v.clone() }
-        else if a=="--title" { req.title = v.clone() }
-        else if a=="--template" { req.template = v.clone() }
-        else if a=="--note" { req.arg2 = v.clone() }
-        else {
-            let beam: Option<u64> = try std.num.parse_u64(v)
-            let n = beam ?? 0u64
-            if n<1 || n>8 { fail Invalid { why:"--beam must be an integer from 1 to 8" } }
-            req.beam = n.to_u32()
-        }
-    }
-    let grouped = cmd=="notes" || cmd=="models" || cmd=="record"
-    if grouped && !pos.is_empty() { req.sub = pos[0].clone() }
-    let index: u64 = if grouped { 1 } else { 0 }
-    let takes_arg = if cmd=="notes" { req.sub!="list" } else if cmd=="models" { req.sub=="download" }
-        else if cmd=="record" { req.sub=="start" } else { cmd!="status" }
-    if pos.len()>index {
-        if pos.len()>index+1 || !takes_arg { fail Invalid { why:"unexpected argument for $cmd" } }
-        req.arg1 = pos[index].clone()
-    }
-    if cmd=="notes" && req.sub=="search" && req.arg1.trim().is_empty() {
-        fail Invalid { why:"provide text to search for" }
-    }
-    if cmd=="record" && req.sub!="start" && !req.lang.is_empty() {
-        fail Invalid { why:"--lang applies to record start" }
-    }
-    req
+priv fn abs_path(cwd: str, p: str) -> str {
+    if p.is_empty() || p.starts_with("/") { return p.clone() }
+    std.path.normalize(std.path.join(cwd, p))
 }
 
-pub fn pretty_json<T: std.Json>(v: T) -> str {
-    let flat = std.json.encode(v)
-    let nice = std.json.format_pretty(flat) catch { std.json.Bad { .. } => flat.clone() }
-    "$nice\n"
-}
-
-pub fn err_out(msg: str, as_json: bool) -> (u8, str) {
-    if as_json { (1, pretty_json(ErrorReply { error: msg.clone() })) } else { (1, "recor: $msg\n") }
+/// Decodes any audio file FFmpeg can read to 16 kHz 16-bit PCM WAV, preserving channels.
+pub fn decode_to_wav_16k(src: str, dst: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command(std.sys.Env.var("RECOR_FFMPEG") ?? "/usr/bin/ffmpeg")
+    cmd.args = ["-nostdin", "-v", "error", "-n", "-protocol_whitelist", "file", "-i", src.clone(), "-vn", "-ar", "16000", "-c:a", "pcm_s16le", dst.clone()]
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if ran is .None {
+        let _ = try_remove_file(dst)
+        return false
+    }
+    true
 }
 
 pub fn new_note(title: str) -> MeetingNote needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
@@ -216,7 +148,6 @@ priv fn no_model(what: str) -> str {
 /// Moves a damaged model out of the way, so Settings offers it for download again.
 priv fn set_aside(path: str) needs { std.sys.Fs } { let _ = move_file(path, "$path.damaged") }
 
-/// The language spoken in `speech`: one this Mac expects, unless another installed one is near certain.
 pub fn detect_language(home: str, speech: [f32], s: Settings) -> str needs { std.sys.Fs, tinyasr.Blas } fails { tinyasr.ModelError } {
     let lid = load_lid(home)?
     let have = installed_languages(home)
@@ -225,6 +156,7 @@ pub fn detect_language(home: str, speech: [f32], s: Settings) -> str needs { std
 }
 
 priv fn expected_languages(s: Settings) -> Vec<str> { if s.auto_languages.is_empty() { ["en", "nl"] } else { s.auto_languages.clone() } }
+
 pub fn likely_languages(home: str, s: Settings) -> Vec<str> needs { std.sys.Fs } {
     let have = installed_languages(home)
     let out: Vec<str> = []
@@ -282,6 +214,8 @@ pub fn enhance_saved_note(id: str, s: Settings, template: str) -> str needs { st
 pub fn transcribe_file(req: CliReq, path: str, s: Settings) -> (u8, str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, tinyasr.Blas } {
     let home = recor_home()
     let lang = if req.lang.is_empty() { s.language.clone() } else { req.lang.clone() }
+    let why_lang = validate_lang_arg(home, lang)
+    if !why_lang.is_empty() { return err_out(why_lang, req.json_out) }
     let auto = lang == "auto"
     let vad = load_vad(home) catch { tinyasr.ModelError { msg } => return err_out(msg, req.json_out) }
     if auto {
@@ -291,30 +225,49 @@ pub fn transcribe_file(req: CliReq, path: str, s: Settings) -> (u8, str) needs {
     let langs = languages_for(home, lang, auto, s)
     let t0 = std.perf.now_ns()
     let rec = load_recognizer(home, langs.view_of()) catch { tinyasr.ModelError { msg } => return err_out(msg, req.json_out) }
+    if !s.vocabulary.is_empty() { rec.set_vocabulary(s.vocabulary.view_of()) }
     let t2 = std.perf.now_ns()
     let (segs, audio_s) = tinyasr.transcribe_wav(rec, vad, path, 0, req.beam.to_u64()) catch { tinyasr.ModelError { msg } => return err_out(msg, req.json_out) }
     let t3 = std.perf.now_ns()
     let load_ms = (t2 - t0).to_f64() / 1000000.0
     let dec_ms = (t3 - t2).to_f64() / 1000000.0
     let rtf = if audio_s > 0.0 { (dec_ms / 1000.0) / audio_s } else { 0.0 }
-    let full = ""
-    for i in 0u64..segs.len() {
-        if i > 0 { full.push(" ") }
-        full.push(segs[i].text)
-    }
     if req.cmd == "import" {
         let now = now_iso()
-        let n = MeetingNote { id: new_id("note", now, std.perf.now_ns()), title: if req.title.is_empty() { req.arg1.clone() } else { req.title.clone() }, created_at: now.clone(), updated_at: now, language: lang.clone(), duration_sec: audio_s.to_u64().to_u32() }
-        for seg in segs {
-            n.transcript.push(TranscriptLine { speaker: "", text: seg.text.clone(), start_sec: seg.start, end_sec: seg.end, language: seg.language.clone() })
+        let samples = std.f64.round(audio_s * 16000.0).to_u64()
+        let dur_sec = if samples == 0 { 0u32 } else { std.num.max(1u64, samples / 16000).to_u32() }
+        let n = MeetingNote {
+            id: new_id("note", now, std.perf.now_ns()),
+            title: if req.title.is_empty() { req.arg1.clone() } else { req.title.clone() },
+            created_at: now.clone(),
+            updated_at: now,
+            language: lang.clone(),
+            duration_sec: dur_sec,
         }
+        let lines: Vec<TranscriptLine> = []
+        for seg in segs {
+            lines.push(TranscriptLine { speaker: "", text: seg.text.clone(), start_sec: seg.start, end_sec: seg.end, language: seg.language.clone() })
+        }
+        apply_vocab_to_lines(mut lines, s.vocabulary.view_of())
+        n.transcript = move lines
         if req.sub == "recorded" {
             n.id = req.arg2.clone()
-            n.recordings.push(NoteRecording { id: req.arg2.clone(), seconds:n.duration_sec })
+            n.recordings.push(NoteRecording { id: req.arg2.clone(), seconds: dur_sec, samples })
         }
         if !add_note(n) { return err_out("could not save import", req.json_out) }
         if req.json_out { return (0, pretty_json(n)) }
         return (0, note_to_markdown(n))
+    }
+    if !s.vocabulary.is_empty() {
+        for i in 0u64..segs.len() {
+            let (fixed, changed) = apply_vocab_corrections(segs[i].text, s.vocabulary.view_of())
+            if changed { segs[i].text = fixed }
+        }
+    }
+    let full = ""
+    for i in 0u64..segs.len() {
+        if i > 0 { full.push(" ") }
+        full.push(segs[i].text)
     }
     if req.json_out {
         return (0, pretty_json(TranscribeReply {
@@ -329,6 +282,9 @@ priv fn execute_cli_req(req: CliReq) -> (u8, str) needs { std.sys.Env, std.sys.F
     let home = recor_home()
     let s = load_settings()
 
+    if req.cmd == "open" || req.cmd == "prompt" || req.cmd == "self-shot" {
+        return err_out("'${req.cmd}' is not supported on headless Linux", req.json_out)
+    }
     if req.cmd == "record" || req.cmd == "status" { return capture_request(req) }
     if req.cmd == "transcribe" || req.cmd == "import" {
         if req.arg1.is_empty() || req.no_wait { return err_out("provide a local audio file, synchronous mode only", req.json_out) }
@@ -339,22 +295,59 @@ priv fn execute_cli_req(req: CliReq) -> (u8, str) needs { std.sys.Env, std.sys.F
         let decoded: Option<std.sys.Output> = try std.sys.Process.run(cmd)
         let ok = decoded is .Some(_)
         let res = if !ok { err_out("cannot decode audio with FFmpeg", req.json_out) } else { transcribe_file(req, tmp, s) }
-        std.sys.Fs.remove(tmp) catch { std.sys.IoError { .. } => {} }
+        let _ = try_remove_file(tmp)
         return res
     }
     if req.cmd == "notes" {
-        if req.sub.is_empty() || req.sub == "list" || req.sub == "search" {
+        if req.sub.is_empty() || req.sub == "list" {
             let all = list_notes()
+            let today = if req.today { now_iso() } else { "" }
             let items: Vec<NoteSummary> = []
             let plain = ""
             for n in all {
-                if req.sub == "search" && !note_matches(n, req.arg1) { continue }
+                if req.today && !note_is_on_date(n, today) { continue }
                 items.push(NoteSummary {
                     id: n.id.clone(), title: n.title.clone(), created_at: n.created_at.clone(),
                     duration_sec: n.duration_sec, language: note_languages(n),
                     template: n.template.clone(), segments: n.transcript.len(),
                 })
-                plain.push("${n.id}\t${n.title}\t${format_mmss(n.duration_sec)}\t${n.language}\n")
+                plain.push("${n.id}\t${n.title}\t${format_mmss(n.duration_sec)}\t${note_languages(n)}\n")
+            }
+            if req.json_out { return (0, pretty_json(NotesListReply { notes: items })) }
+            return (0, plain)
+        }
+        if req.sub == "latest" {
+            let all = list_notes()
+            if all.is_empty() { return err_out("no notes found", req.json_out) }
+            let n = if req.raw { note_with_raw_text(all[0]) } else { all[0].clone() }
+            if req.deduplicate { n = note_deduplicated(n) }
+            if !req.json_out { return (0, note_to_markdown(n)) }
+            return (0, pretty_json(n))
+        }
+        if req.sub == "search" {
+            let all = list_notes()
+            if req.fuzzy {
+                let hits = fuzzy_search_notes(all.view_of(), req.arg1)
+                if req.json_out {
+                    return (0, pretty_json(FuzzySearchReply { query: req.arg1.clone(), results: hits }))
+                }
+                let plain = ""
+                for h in hits {
+                    let loc = if h.timestamp.is_empty() { h.source.clone() } else { h.timestamp.clone() }
+                    plain.push("${h.id}\t${h.title}\t$loc\t${h.snippet}\n")
+                }
+                return (0, plain)
+            }
+            let items: Vec<NoteSummary> = []
+            let plain = ""
+            for n in all {
+                if !note_matches(n, req.arg1) { continue }
+                items.push(NoteSummary {
+                    id: n.id.clone(), title: n.title.clone(), created_at: n.created_at.clone(),
+                    duration_sec: n.duration_sec, language: note_languages(n),
+                    template: n.template.clone(), segments: n.transcript.len(),
+                })
+                plain.push("${n.id}\t${n.title}\t${format_mmss(n.duration_sec)}\t${note_languages(n)}\n")
             }
             if req.json_out { return (0, pretty_json(NotesListReply { notes: items })) }
             return (0, plain)
@@ -366,9 +359,11 @@ priv fn execute_cli_req(req: CliReq) -> (u8, str) needs { std.sys.Env, std.sys.F
             return (0, "${n.id}\n")
         }
         if req.sub == "show" || req.sub == "export" {
-            let .Some(n) = load_note(req.arg1) else {
+            let .Some(loaded) = load_note(req.arg1) else {
                 return err_out("note '${req.arg1}' not found", req.json_out)
             }
+            let n = if req.raw { note_with_raw_text(loaded) } else { loaded }
+            if req.deduplicate { n = note_deduplicated(n) }
             if req.sub == "export" && req.json_out { return (0, pretty_json(ExportReply { id: n.id.clone(), markdown: note_to_markdown(n) })) }
             if !req.json_out { return (0, note_to_markdown(n)) }
             return (0, pretty_json(n))
@@ -382,7 +377,10 @@ priv fn execute_cli_req(req: CliReq) -> (u8, str) needs { std.sys.Env, std.sys.F
             for f in files { out.push("$f\n") }
             return (0, out)
         }
-        return err_out("unknown notes subcommand '${req.sub}' (use list, show, new, search, export, audio)", req.json_out)
+        if req.sub == "clip" {
+            return cli_notes_clip(home, req)
+        }
+        return err_out("unknown notes subcommand '${req.sub}' (use list, latest, show, new, search, export, audio, clip)", req.json_out)
     }
 
     if req.cmd == "enhance" {
@@ -407,7 +405,6 @@ priv fn execute_cli_req(req: CliReq) -> (u8, str) needs { std.sys.Env, std.sys.F
         if req.arg1.is_empty() { return err_out("missing question", req.json_out) }
         let all = list_notes()
         let cur = if !req.arg2.is_empty() {
-            // about this note only
             all = []
             let .Some(one) = load_note(req.arg2) else { return err_out("note '${req.arg2}' not found", req.json_out) }
             one
@@ -453,22 +450,73 @@ priv fn execute_cli_req(req: CliReq) -> (u8, str) needs { std.sys.Env, std.sys.F
 pub fn main() -> u8 {
     provide { std.sys.Host, tinyasr.Blas } {
         let args = std.os.args()
-        if args.is_empty() || args.contains("--help") {
-            return write_stdout("recor status | record start [TITLE] [--lang LANG] | record stop (set RECOR_SOURCE for start)\nrecor transcribe|import FILE [--lang auto|en|nl] [--beam 1-8] [--title TITLE]\nrecor notes list|new|show|export|search|audio [ARG]\nrecor models list|download [PACK] | ask QUESTION [--note ID] | enhance [ID] [--template NAME] | config get [--json]\n")
+        if args.is_empty() {
+            let (code, body) = help_out(usage_text(), false)
+            let _ = write_stdout(body)
+            return code
         }
-        let req = parse_cli(args.view_of()) catch { Invalid { why } => {
-            let (_, error) = err_out(why,args.contains("--json"))
+        let req = parse_cli_args(args.view_of()) catch { CliArgError { why } => {
+            let (_, error) = err_out(why, args.contains("--json"))
             let _ = write_stdout(error)
             return 1
         }}
-        if req.cmd=="config" && (req.arg1.is_empty() || req.arg1=="get") {
+        if req.help {
+            let text = if req.cmd == "-h" || req.cmd == "--help" || req.cmd == "help" {
+                usage_text()
+            } else {
+                command_help(req.cmd, req.sub)
+            }
+            let (code, body) = help_out(text, req.json_out)
+            let _ = write_stdout(body)
+            return code
+        }
+        if req.cmd == "config" {
+            let sub = if req.sub.is_empty() { "get" } else { req.sub.clone() }
+            if sub != "get" && sub != "set" && sub != "reset" {
+                let (code, body) = err_out("unknown config subcommand '$sub' (use get, set, reset)", req.json_out)
+                let _ = write_stdout(body)
+                return code
+            }
+            if sub == "set" {
+                if req.arg1.is_empty() || req.arg2.is_empty() {
+                    let (code, body) = err_out("usage: recor config set <key> <value>", req.json_out)
+                    let _ = write_stdout(body)
+                    return code
+                }
+                let s = load_settings()
+                let why = apply_config_set(recor_home(), mut s, req.arg1, req.arg2)
+                if !why.is_empty() {
+                    let (code, body) = err_out(why, req.json_out)
+                    let _ = write_stdout(body)
+                    return code
+                }
+                if !save_settings(s) {
+                    let (code, body) = err_out("couldn't save the settings", req.json_out)
+                    let _ = write_stdout(body)
+                    return code
+                }
+            }
+            if sub == "reset" && !save_settings(default_settings(recor_home())) {
+                let (code, body) = err_out("couldn't save the settings", req.json_out)
+                let _ = write_stdout(body)
+                return code
+            }
             let s = load_settings()
-            s.ai_api_key = ""
-            s.custom_api_key = ""
+            if !s.ai_api_key.is_empty() { s.ai_api_key = "(set)" }
+            if !s.custom_api_key.is_empty() { s.custom_api_key = "(set)" }
             return write_stdout(pretty_json(s))
         }
+        if req.cmd == "vocab" {
+            let (code, body) = cli_vocab(req)
+            if !body.is_empty() { let _ = write_stdout(body) }
+            return code
+        }
+        let cwd = std.sys.Env.var("PWD") ?? ""
+        if req.cmd == "notes" && req.sub == "clip" && !req.output.is_empty() && !cwd.is_empty() {
+            req.output = abs_path(cwd, req.output)
+        }
         let (code, body) = execute_cli_req(req)
-        if write_stdout(body)!=0 { return 1 }
+        if write_stdout(body) != 0 { return 1 }
         code
     }
 }
