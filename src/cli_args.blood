@@ -143,7 +143,7 @@ pub fn command_help(cmd: str, sub: str) -> str {
         return "usage: recor record start [\"<title>\"] [--lang auto|en|nl|…] | stop [--no-wait] [--json]\n"
     }
     if cmd == "import" {
-        return "usage: recor import <audio file> [--title \"<title>\"] [--lang auto|en|nl|…] [--beam 1-8] [--no-wait] [--json]\n\nTranscribe an audio or video file into a new note.\n"
+        return "usage: recor import <audio file> [--title \"<title>\"] [--lang auto|en|nl|…] [--no-wait] [--json]\n\nTranscribe an audio or video file into a new note.\nOn Linux it also takes --beam 1-8; on the Mac the app transcribes it with your Decoding setting.\n"
     }
     if cmd == "transcribe" {
         return "usage: recor transcribe <audio file> [--lang auto|en|nl|…] [--beam 1-8] [--json]\n\nTranscribe an audio or video file and print only the text.\n"

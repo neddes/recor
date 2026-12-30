@@ -1,255 +1,116 @@
 namespace recor
 
-// Acoustic echo handling between Me (microphone) and Other (system audio):
-// 1. Display-only transcript deduplication (`--deduplicate`): hides likely echo duplicates
-//    in output without altering the stored note.
-// 2. Conservative segment-level audio echo detection (`is_mic_segment_echo`): compares a
-//    finished microphone segment's 10 ms RMS envelope against aligned system audio, dropping
-//    only segments that are clearly delayed, quieter copies of system audio across every
-//    sub-window (never dropping short replies, clean mic speech or double-talk).
+// Without headphones the microphone also hears the other side, so their words can show up twice: once as
+// Other and once, a little garbled, as Me. `--deduplicate` hides those in what is shown. The stored note and
+// its audio never change: a reply spoken over an echo can't be told from it reliably enough to throw text away.
 
-priv fn char_trigrams_contained(needle: str, haystack: str) -> f64 {
-    if needle.len() < 3 || haystack.len() < 3 { return 0.0 }
-    let total: u64 = 0
-    let hit: u64 = 0
-    let i: u64 = 0
-    while i + 3 <= needle.len() {
-        let end_ok = i + 3 == needle.len() || (needle.byte(i + 3) & 192) != 128
-        if (needle.byte(i) & 192) != 128 && end_ok {
-            total += 1
-            if haystack.contains(needle[i..i + 3]) { hit += 1 }
-        }
-        i += 1
-    }
-    if total == 0 { 0.0 } else { hit.to_f64() / total.to_f64() }
+priv struct EchoWord {
+    pub norm: str
+    pub at: f32           // estimated time, from its place in the line
+    pub slack: f32        // how far off that estimate may be
 }
 
-priv fn join_spaces(words: [str]) -> str {
-    let out = ""
-    for i in 0u64..words.len() {
-        if i > 0 { out.push(" ") }
-        out.push(words[i])
+/// The words of a line with a guess at when each was said.
+priv fn echo_words(line: TranscriptLine, text: str, r#from: u64) -> Vec<EchoWord> {
+    let out: Vec<EchoWord> = []
+    let dur = std.f32.max(0.0f32, line.end_sec - line.start_sec)
+    let len = std.num.max(1u64, line.text.len()).to_f32()
+    for sp in tokenize_words(text) {
+        let mid = (r#from + (sp.start + sp.end) / 2).to_f32()
+        out.push(EchoWord { norm: sp.norm.clone(), at: line.start_sec + dur * mid / len, slack: dur * 0.15f32 })
     }
     out
 }
 
-priv fn line_words(text: str) -> Vec<str> {
-    let spans = tokenize_words(text)
-    let out = Vec.with_capacity<str>(spans.len())
-    for sp in spans { out.push(sp.norm.clone()) }
+/// Byte ranges of the sentences in `text`, each including the space after it.
+priv fn sentence_ranges(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    for i in 0u64..text.len() {
+        let c = text.byte(i)
+        if c == 32 && i > start {
+            let p = text.byte(i - 1)
+            if p == 46 || p == 33 || p == 63 { out.push((start, i + 1)); start = i + 1 }
+        }
+    }
+    if start < text.len() { out.push((start, text.len())) }
     out
 }
 
-priv fn words_char_len(words: [str]) -> u64 {
-    let n: u64 = 0
-    for w in words { n += w.len() }
-    n
-}
+priv fn echo_weight(w: str) -> f64 { if w.len() >= 4 { 2.0 } else { 1.0 } }
 
-/// Weighted fraction of `me_words` matched by `other_words`. Content words (len >= 4) count double.
-priv fn echo_word_coverage(me_words: [str], other_words: [str]) -> f64 {
-    if me_words.is_empty() || other_words.is_empty() { return 0.0 }
-    let total_w: f64 = 0.0
-    let hit_w: f64 = 0.0
-    for mw in me_words {
-        let weight = if mw.len() >= 4 { 2.0 } else { 1.0 }
-        total_w += weight
-        let best: f64 = 0.0
-        for ow in other_words {
-            if mw == ow {
-                best = 1.0
-                break
-            }
-            if mw.len() >= 4 && ow.len() >= 4 {
-                let s = word_similarity(mw, ow)
-                if s > best { best = s }
+/// Whether the sentence `me` repeats, in the same order and at the same moment, what `other` says.
+priv fn is_echo_sentence(me: [EchoWord], other: [EchoWord]) -> bool {
+    let n = me.len()
+    let m = other.len()
+    let chars: u64 = 0
+    let total = 0.0
+    for w in me { chars += w.norm.len(); total += echo_weight(w.norm) }
+    // "ja, oké" and the like are replies
+    if n < 3 || chars < 12 || m == 0 { return false }
+
+    // how alike each pair of words is, 0 for those said at another moment
+    let like = Vec.filled<f64>(n * m, 0.0)
+    for i in 0u64..n {
+        for j in 0u64..m {
+            if std.f32.abs(me[i].at - other[j].at) > 1.5f32 + me[i].slack + other[j].slack { continue }
+            let s = if me[i].norm == other[j].norm { 1.0 }
+                else if me[i].norm.len() >= 4 && other[j].norm.len() >= 4 { word_similarity(me[i].norm, other[j].norm) }
+                else { 0.0 }
+            if s >= 0.72 { like[i * m + j] = s * echo_weight(me[i].norm) }
+        }
+    }
+    // The best match in order, within a stretch about as long as the sentence: in a long enough monologue any
+    // sentence finds its small words back.
+    let span = n + n / 2 + 1
+    let from_j: u64 = 0
+    while from_j < m {
+        let to_j = std.num.min(m, from_j + span)
+        let cols = to_j - from_j + 1
+        let best = Vec.filled<f64>((n + 1) * cols, 0.0)
+        for i in 0u64..n {
+            for j in from_j..to_j {
+                let k = j - from_j
+                let skip = std.f64.max(best[i * cols + k + 1], best[(i + 1) * cols + k])
+                let pair = like[i * m + j]
+                best[(i + 1) * cols + k + 1] = if pair > 0.0 { std.f64.max(skip, best[i * cols + k] + pair) } else { skip }
             }
         }
-        if best >= 0.72 { hit_w += weight * best }
+        if best[n * cols + cols - 1] >= total * 0.7 { return true }
+        if to_j == m { break }
+        from_j += 1
     }
-    if total_w <= 0.0 { 0.0 } else { hit_w / total_w }
+    false
 }
 
-/// True when `me` overlaps `other` closely enough in time to be speaker-to-mic bleed.
-/// Repeating a phrase several seconds later does not overlap.
-priv fn echo_time_overlaps(me: TranscriptLine, other: TranscriptLine) -> bool {
-    let m0 = me.start_sec
-    let m1 = std.f32.max(me.end_sec, me.start_sec + 0.5f32)
-    let o0 = other.start_sec
-    let o1 = std.f32.max(other.end_sec, other.start_sec + 0.5f32)
-    if m0 > o1 + 2.0f32 || m1 < o0 - 1.0f32 { return false }
-    let ov_start = std.f32.max(m0, o0 - 1.0f32)
-    let ov_end = std.f32.min(m1, o1 + 2.0f32)
-    ov_end > ov_start
-}
-
-/// Returns a display-only copy of `lines` with likely `Me` echo duplicates of `Other` hidden.
-/// Short replies ("ja", "oké"), genuinely different overlapping speech and later repetitions are kept.
+/// A copy of `lines` without the sentences of Me that are an echo of Other. Short replies, other words spoken
+/// at the same time and later repetitions stay, also in a paragraph that is an echo for the rest.
 pub fn deduplicate_transcript(lines: [TranscriptLine]) -> Vec<TranscriptLine> {
     let out: Vec<TranscriptLine> = []
-    for i in 0u64..lines.len() {
-        let m = lines[i]
-        if m.speaker != "Me" {
-            out.push(m.clone())
-            continue
+    for l in lines {
+        if l.speaker != "Me" { out.push(l.clone()); continue }
+        let other: Vec<EchoWord> = []
+        for o in lines {
+            if o.speaker != "Other" || o.start_sec > l.end_sec + 2.0f32 || o.end_sec < l.start_sec - 2.0f32 { continue }
+            for w in echo_words(o, o.text, 0) { other.push(w.clone()) }
         }
-        let m_words = line_words(m.text)
-        if m_words.len() < 3 || words_char_len(m_words.view_of()) < 12 {
-            out.push(m.clone())
-            continue
+        let kept = ""
+        for r in sentence_ranges(l.text) {
+            let part = l.text[r.0..r.1]
+            if !is_echo_sentence(echo_words(l, part, r.0).view_of(), other.view_of()) { kept.push(part) }
         }
-        let o_words: Vec<str> = []
-        for j in 0u64..lines.len() {
-            if j == i || lines[j].speaker != "Other" { continue }
-            if !echo_time_overlaps(m, lines[j]) { continue }
-            for w in line_words(lines[j].text) { o_words.push(w.clone()) }
-        }
-        if o_words.is_empty() {
-            out.push(m.clone())
-            continue
-        }
-        let wcov = echo_word_coverage(m_words.view_of(), o_words.view_of())
-        let m_flat = join_spaces(m_words.view_of())
-        let o_flat = join_spaces(o_words.view_of())
-        let tcov = char_trigrams_contained(m_flat, o_flat)
-        let is_echo = wcov >= 0.55 || (wcov >= 0.42 && tcov >= 0.55)
-        if !is_echo { out.push(m.clone()) }
+        kept = kept.trim()
+        if kept.is_empty() && !l.text.trim().is_empty() { continue }
+        let c = l.clone()
+        if !kept.is_empty() { c.text = kept }
+        out.push(c)
     }
     out
 }
 
-/// Returns a display copy of `note` with echo duplicates hidden (never modifies disk).
+/// A copy of `note` to show, without echoes. Never written to disk.
 pub fn note_deduplicated(note: MeetingNote) -> MeetingNote {
     let copy = note.clone()
     copy.transcript = deduplicate_transcript(note.transcript.view_of())
     copy
-}
-
-// ---- Segment-level audio echo detector (10 ms RMS envelope correlation) ----
-
-priv const ENV_HOP: u64 = 160        // 10 ms at 16 kHz
-priv const ENV_MIN_LAG: i64 = -3     // -30 ms timestamp jitter
-priv const ENV_MAX_LAG: i64 = 35     // +350 ms acoustic + capture lag
-
-priv fn rms_envelope_10ms(pcm: [f32]) -> Vec<f32> {
-    let n = pcm.len() / ENV_HOP
-    let out = Vec.with_capacity<f32>(n)
-    for i in 0u64..n {
-        let base = i * ENV_HOP
-        let sum = 0.0
-        for j in 0u64..ENV_HOP {
-            let v = pcm[base + j].to_f64()
-            sum += v * v
-        }
-        out.push(std.f64.sqrt(sum / ENV_HOP.to_f64()).to_f32())
-    }
-    out
-}
-
-/// Best Pearson correlation and RMS pair between `em[a..b]` and `es` aligned by `sys_shift` (in 10 ms steps),
-/// searching lag in `[min_l, max_l]` (positive lag means `mic` lags behind `sys`).
-priv fn env_best_corr(em: [f32], es: [f32], a: u64, b: u64, sys_shift: i64, min_l: i64, max_l: i64) -> (f64, i64, f64, f64) {
-    if b <= a || b - a < 20 { return (-1.0, 0, 0.0, 0.0) }
-    let best_r = -1.0
-    let best_lag: i64 = 0
-    let best_rms_m = 0.0
-    let best_rms_s = 0.0
-    let lag = min_l
-    while lag <= max_l {
-        // Overlap: m_idx in [a, b), s_idx = m_idx + sys_shift - lag in [0, es.len())
-        let off = sys_shift - lag
-        let lo_i = std.num.max(a.to_i64(), -off)
-        let hi_i = std.num.min(b.to_i64(), es.len().to_i64() - off)
-        if hi_i - lo_i >= 20 {
-            let lo = lo_i.to_u64()
-            let hi = hi_i.to_u64()
-            let len = (hi - lo).to_f64()
-            let sum_m = 0.0
-            let sum_s = 0.0
-            let sq_m = 0.0
-            let sq_s = 0.0
-            for m_idx in lo..hi {
-                let s_idx = (m_idx.to_i64() + off).to_u64()
-                let vm = em[m_idx].to_f64()
-                let vs = es[s_idx].to_f64()
-                sum_m += vm
-                sum_s += vs
-                sq_m += vm * vm
-                sq_s += vs * vs
-            }
-            let mean_m = sum_m / len
-            let mean_s = sum_s / len
-            let var_m = 0.0
-            let var_s = 0.0
-            let cov = 0.0
-            for m_idx in lo..hi {
-                let s_idx = (m_idx.to_i64() + off).to_u64()
-                let dm = em[m_idx].to_f64() - mean_m
-                let ds = es[s_idx].to_f64() - mean_s
-                var_m += dm * dm
-                var_s += ds * ds
-                cov += dm * ds
-            }
-            let den = std.f64.sqrt(var_m * var_s)
-            if den > 1e-6 {
-                let r = cov / den
-                if r > best_r {
-                    best_r = r
-                    best_lag = lag
-                    best_rms_m = std.f64.sqrt(sq_m / len)
-                    best_rms_s = std.f64.sqrt(sq_s / len)
-                }
-            }
-        }
-        lag += 1
-    }
-    (best_r, best_lag, best_rms_m, best_rms_s)
-}
-
-/// True when `mic` (a single finished segment of 16 kHz mono audio) is almost purely a delayed,
-/// quieter copy of `sys` (`sys` starts `lead_samples` before `mic`).
-/// Short utterances (< 1.0 s or < 3 words), clean mic speech and double-talk always return false.
-pub fn is_mic_segment_echo(mic: [f32], sys: [f32], lead_samples: u64, text: str) -> bool {
-    if mic.len() < 16000 || line_words(text).len() < 3 { return false }
-    let em = rms_envelope_10ms(mic)
-    let es = rms_envelope_10ms(sys)
-    if em.len() < 50 || es.len() < em.len() { return false }
-    let shift = (lead_samples / ENV_HOP).to_i64()
-    let (r_all, lag, rms_m, rms_s) = env_best_corr(em.view_of(), es.view_of(), 0, em.len(), shift, ENV_MIN_LAG, ENV_MAX_LAG)
-    if rms_s < 0.008 || rms_m >= rms_s * 0.70 || r_all < 0.90 { return false }
-
-    // Check every 1.0 s active sub-window at the same lag (±20 ms) so talking over Other inside a
-    // longer echoed segment is never dropped.
-    let pos: u64 = 0
-    while pos + 100 <= em.len() {
-        let sq = 0.0
-        for i in pos..pos + 100 {
-            let v = em[i].to_f64()
-            sq += v * v
-        }
-        if std.f64.sqrt(sq / 100.0) >= 0.005 {
-            let (sr, _, srm, srs) = env_best_corr(em.view_of(), es.view_of(), pos, pos + 100, shift, lag - 2, lag + 2)
-            if sr < 0.85 || srs < 0.005 || srm >= srs * 0.75 { return false }
-        }
-        pos += 50
-    }
-    true
-}
-
-/// Checks whether a finished microphone segment `[start_sec, end_sec]` of recording `id` on disk
-/// is acoustic echo of `sys.wav`. Never drops on any read error or incomplete `sys.wav`.
-pub fn segment_is_audio_echo(home: str, id: str, start_sec: f32, end_sec: f32, text: str) -> bool needs { std.sys.Fs } {
-    if end_sec - start_sec < 1.0f32 || line_words(text).len() < 3 { return false }
-    let start_s = if start_sec > 0.0f32 { (start_sec.to_f64() * 16000.0).to_u64() } else { 0u64 }
-    let end_s = (end_sec.to_f64() * 16000.0).to_u64()
-    if end_s <= start_s + 16000 { return false }
-    let want = end_s - start_s
-    let lead_want: u64 = 6400 // 400 ms before start_s to cover up to +350 ms lag
-    let sys_start = if start_s > lead_want { start_s - lead_want } else { 0u64 }
-    let lead = start_s - sys_start
-    let sys_want = lead + want + 800
-    let mic = read_channel(home, id, REC_MIC, start_s, want) catch { CannotRead { .. } => return false }
-    let sys = read_channel(home, id, REC_SYS, sys_start, sys_want) catch { CannotRead { .. } => return false }
-    if mic.len() < 16000 || sys.len() < lead + mic.len() { return false }
-    is_mic_segment_echo(mic.view_of(), sys.view_of(), lead, text)
 }

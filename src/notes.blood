@@ -262,6 +262,11 @@ pub fn has_recording(note: MeetingNote, id: str) -> bool {
     false
 }
 
+/// A note's length in whole seconds; anything at all counts as one.
+pub fn whole_seconds(samples: u64) -> u32 {
+    if samples == 0 { 0u32 } else { std.num.max(1u64, samples / 16000).to_u32() }
+}
+
 /// Puts a recording's transcript into a note, where it belongs in time: recordings follow each other in the
 /// order they were made (their ids start with the date), whichever is transcribed first. Adding one twice
 /// changes nothing.
@@ -275,7 +280,7 @@ pub fn add_recording(mut note: MeetingNote, rec: NoteRecording, lines: [Transcri
         known_samples += s
         if r.id < rec.id { before_samples += s; at += 1 }
     }
-    let known_sec = (known_samples / 16000).to_u32()
+    let known_sec = whole_seconds(known_samples)
     // notes from before recordings were kept track of start with what they already had
     let prefix_samples = if note.duration_sec > known_sec { (note.duration_sec - known_sec).to_u64() * 16000 } else { 0u64 }
     let offset = ((before_samples + prefix_samples).to_f64() / 16000.0).to_f32()
@@ -303,7 +308,7 @@ pub fn add_recording(mut note: MeetingNote, rec: NoteRecording, lines: [Transcri
     for l in later { out.push(l.clone()) }
     note.transcript = move out
     let total_samples = prefix_samples + known_samples + rec_samples
-    note.duration_sec = if total_samples == 0 { 0u32 } else { std.num.max(1u64, total_samples / 16000).to_u32() }
+    note.duration_sec = whole_seconds(total_samples)
     note.recordings.push(rec.clone())
     note.recordings.sort_by { a, b => std.Ord.cmp(a.id, b.id) }
 }

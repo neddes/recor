@@ -46,6 +46,11 @@ pub fn main() -> u8 {
             let _ = write_stdout(body)
             return code
         }
+        if req.cmd == "import" && args.contains("--beam") {
+            let (code, body) = err_out("--beam only works with transcribe; for imports: recor config set beam_width <1-8>", req.json_out)
+            let _ = write_stdout(body)
+            return code
+        }
         if req.cmd == "config" {
             let sub = if req.sub.is_empty() { "get" } else { req.sub.clone() }
             if sub != "get" && sub != "reset" && sub != "set" {

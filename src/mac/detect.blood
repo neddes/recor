@@ -235,14 +235,13 @@ priv fn classify_window_title(raw: str) -> (u64, str) {
     }
 
     // Other browser/desktop call services
-    let services: [(str, str); 8] = [
+    let services: [(str, str); 7] = [
         ("whereby", "Whereby Call"),
         ("riverside", "Riverside Call"),
         ("cal video", "Cal.com Call"),
         ("jitsi meet", "Jitsi Meet"),
         ("webex", "Webex Meeting"),
         ("discord", "Discord Call"),
-        ("around", "Around Call"),
         ("bigbluebutton", "BigBlueButton"),
     ]
     for sv in services {
@@ -254,15 +253,13 @@ priv fn classify_window_title(raw: str) -> (u64, str) {
         }
     }
 
-    // Browser tab explicitly playing audio or clearly titled as a call/meeting (skip generic docs/mail).
+    // A browser tab that plays audio, other than the usual suspects.
     let skip_apps: [str; 5] = ["google docs", "gmail", "inbox", "youtube", "spotify"]
     for sk in skip_apps { if low.contains(sk) { return (0, "") } }
-    let call_words: [str; 8] = ["call", "meeting", "standup", "conference", "webinar", "gesprek", "vergadering", "interview"]
-    let looks_call = has_audio
-    for w in call_words { if low.contains(w) { looks_call = true } }
-    if looks_call && !is_generic_title(low) {
-        let capped = if clean.len() > 80 { clean[0..80].trim() } else { clean }
-        return (1, capped)
+    if has_audio && !is_generic_title(low) {
+        let end = std.num.min(80u64, clean.len())
+        while end > 0 && end < clean.len() && (clean.byte(end) & 192) == 128 { end -= 1 }
+        return (1, clean[0..end].trim())
     }
     (0, "")
 }

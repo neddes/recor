@@ -235,7 +235,7 @@ pub fn transcribe_file(req: CliReq, path: str, s: Settings) -> (u8, str) needs {
     if req.cmd == "import" {
         let now = now_iso()
         let samples = std.f64.round(audio_s * 16000.0).to_u64()
-        let dur_sec = if samples == 0 { 0u32 } else { std.num.max(1u64, samples / 16000).to_u32() }
+        let dur_sec = whole_seconds(samples)
         let n = MeetingNote {
             id: new_id("note", now, std.perf.now_ns()),
             title: if req.title.is_empty() { req.arg1.clone() } else { req.title.clone() },

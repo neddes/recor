@@ -2,7 +2,7 @@ namespace recor
 
 // User-configured local vocabulary (names, companies, technical terms; nothing built in).
 // Conservative near-match correction preserves the original ASR wording in `TranscriptLine.raw_text`
-// and refuses to alter common ordinary words.
+// and only rewrites words that are written as names, or long ones that sound exactly like a term.
 
 @derive(std.Json)
 pub struct VocabReply {
@@ -57,17 +57,6 @@ pub fn remove_vocab_term(mut s: Settings, raw: str) -> bool {
     removed
 }
 
-priv fn is_common_vocab_stopword(w: str) -> bool {
-    let stops: [str; 48] = [
-        "the", "and", "that", "this", "with", "from", "have", "were", "their", "there", "about", "which",
-        "would", "could", "should", "other", "after", "first", "where", "under", "metal", "record", "order", "water",
-        "maar", "voor", "naar", "over", "onder", "tussen", "zonder", "binnen", "buiten", "worden", "hebben", "kunnen",
-        "moeten", "zullen", "willen", "deze", "onze", "jullie", "kasteel", "meubel", "systeem", "noord", "zilver", "vermeld",
-    ]
-    for s in stops { if s == w { return true } }
-    false
-}
-
 priv fn same_initial_group(a: str, b: str) -> bool {
     if a.is_empty() || b.is_empty() { return false }
     let pa = phonetic_key(a)
@@ -76,32 +65,45 @@ priv fn same_initial_group(a: str, b: str) -> bool {
     pa.byte(0) == pb.byte(0)
 }
 
-/// Conservative check whether folded candidate `cand` should be replaced by folded vocabulary `term`.
-/// Short terms (<= 4 chars) require an exact match; longer terms allow exact phonetic equality
-/// (e.g. "Noordveld" -> "Nordveld", "Velthoven" -> "Veldhoven") or a single edit on >= 7 chars.
-priv fn is_safe_vocab_match(cand: str, term: str) -> bool {
+/// Whether the word at `at` is written as a name: a capital that isn't just the start of a sentence.
+priv fn looks_like_name(text: str, at: u64) -> bool {
+    let c = text.byte(at)
+    let capital = (c >= 65 && c <= 90) || (c == 195 && at + 1 < text.len() && text.byte(at + 1) >= 128 && text.byte(at + 1) <= 158)
+    if !capital { return false }
+    let i = at
+    while i > 0 {
+        i -= 1
+        let p = text.byte(i)
+        if p == 32 || p == 34 || p == 39 || p == 40 { continue } // space, quotes, bracket
+        return p != 46 && p != 33 && p != 63 && p != 58 && p != 10 // . ! ? : newline
+    }
+    false
+}
+
+/// Whether the folded word `cand` is a misspelling of the folded vocabulary word `term`. `name` says it was
+/// written as a name. An ordinary word ("schoten", "timer") is often one letter away from a name ("Schouten",
+/// "Timmer"), so anything not written as one has to sound exactly like a long term.
+priv fn is_safe_vocab_match(cand: str, term: str, name: bool) -> bool {
     if cand.is_empty() || term.is_empty() { return false }
     if cand == term { return true }
-    // Never fuzzy-replace a common ordinary word.
-    if is_common_vocab_stopword(cand) { return false }
     let tl = term.len()
     let cl = cand.len()
-    if tl <= 4 { return false }
+    if tl <= 4 || cl <= 3 { return false }
+    // "Hendrik" and "Hendriks", "Brouwer" and "Brouwers" are different names, not misspellings.
+    if cand.starts_with(term) || term.starts_with(cand) { return false }
     let diff = if tl > cl { tl - cl } else { cl - tl }
     if diff > 2 { return false }
 
     let ed = edit_distance(cand, term)
-    let pc = phonetic_key(cand)
-    let pt = phonetic_key(term)
-    let pd = edit_distance(pc, pt)
+    if ed > 2 { return false }
+    let pd = edit_distance(phonetic_key(cand), phonetic_key(term))
+    if !name { return pd == 0 && tl >= 9 && cl >= 8 }
 
-    // Exact phonetic match with small spelling difference (e.g. Noordveld/Nordveld, Filips/Philips, Velthoven/Veldhoven).
-    if pd == 0 && ed <= 2 && cl >= 4 { return true }
-    // Single edit on a 7+ letter name with matching phonetic initial (e.g. Kranenberg/Kranenburg).
-    if tl >= 7 && cl >= 6 && ed == 1 && same_initial_group(cand, term) { return true }
-    // Up to 2 edits on a 9+ letter name when phonetically within 1 step and same initial.
-    if tl >= 9 && cl >= 8 && ed <= 2 && pd <= 1 && same_initial_group(cand, term) { return true }
-    false
+    // Sounds the same (Noordveld/Nordveld, Filips/Philips, Velthoven/Veldhoven).
+    if pd == 0 { return true }
+    if !same_initial_group(cand, term) { return false }
+    // One letter off in a longer name (Kranenberg/Kranenburg), or two in a long one that sounds nearly the same.
+    (tl >= 7 && cl >= 6 && ed == 1) || (tl >= 9 && cl >= 8 && pd <= 1)
 }
 
 /// Applies conservative vocabulary replacement to `text`. Returns `(result, changed)`.
@@ -142,7 +144,7 @@ pub fn apply_vocab_corrections(text: str, vocab: [str]) -> (str, bool) {
             // Case 1: k-word term matching k consecutive words.
             if i + k <= words.len() {
                 let all_ok = for j in 0u64..k {
-                    if !is_safe_vocab_match(words[i + j].norm, tm.1[j]) { break false }
+                    if !is_safe_vocab_match(words[i + j].norm, tm.1[j], looks_like_name(text, words[i + j].start)) { break false }
                 } else { true }
                 if all_ok {
                     let orig = text[words[i].start..words[i + k - 1].end]
@@ -159,9 +161,9 @@ pub fn apply_vocab_corrections(text: str, vocab: [str]) -> (str, bool) {
                 }
             }
             // Case 2: single-word term (>= 6 chars) split across 2 adjacent words ("Kranen burg" -> "Kranenburg").
-            if k == 1 && tm.2.len() >= 6 && i + 1 < words.len() {
+            if k == 1 && tm.2.len() >= 6 && i + 1 < words.len() && looks_like_name(text, words[i].start) {
                 let pair = "${words[i].norm}${words[i + 1].norm}"
-                if pair.len() >= 5 && is_safe_vocab_match(pair, tm.2) {
+                if pair.len() >= 5 && is_safe_vocab_match(pair, tm.2, true) {
                     // Only merge across plain space (not punctuation like comma/period).
                     let between = text[words[i].end..words[i + 1].start]
                     if between == " " || between == "-" {

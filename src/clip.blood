@@ -380,6 +380,7 @@ priv struct ClipSegment {
     pub rec_id: str
     pub kept_path: str       // "" when still in recordings/<id>/{mic,sys}.wav
     pub wav_path: str        // decoded WAV path (kept_path if already WAV, or temp file)
+    pub missing: bool        // the note knows this recording, but its audio is gone
     pub recorded_samples: u64
     pub actual_frames: u64
     pub channels: u64
@@ -437,14 +438,14 @@ pub fn clip_note_audio(spec: ClipSpec, note: MeetingNote) -> ClipMeta needs { st
     let segs: Vec<ClipSegment> = []
     for r in note.recordings {
         segs.push(ClipSegment {
-            rec_id: r.id.clone(), kept_path: "", wav_path: "",
+            rec_id: r.id.clone(), kept_path: "", wav_path: "", missing: false,
             recorded_samples: r.effective_samples(), actual_frames: 0, channels: 1, slot_start: 0, slot_end: 0,
         })
     }
     for r in list_recordings(spec.home) {
         if r.note_id != note.id || !r.sealed || has_recording(note, r.id) { continue }
         segs.push(ClipSegment {
-            rec_id: r.id.clone(), kept_path: "", wav_path: "",
+            rec_id: r.id.clone(), kept_path: "", wav_path: "", missing: false,
             recorded_samples: 0, actual_frames: 0, channels: 1, slot_start: 0, slot_end: 0,
         })
     }
@@ -461,7 +462,10 @@ pub fn clip_note_audio(spec: ClipSpec, note: MeetingNote) -> ClipMeta needs { st
         let sys_n = channel_samples(spec.home, segs[i].rec_id, REC_SYS) catch { CannotRead { .. } => 0u64 }
         let max_n = std.num.max(mic_n, sys_n)
         if max_n == 0 {
-            fail ClipError { why: "audio for recording '${segs[i].rec_id}' is missing" }
+            // Its length still places the others on the clock; only a clip that needs it fails.
+            if segs[i].recorded_samples == 0 { fail ClipError { why: "audio for recording '${segs[i].rec_id}' is missing" } }
+            segs[i].missing = true
+            continue
         }
         segs[i].actual_frames = max_n
         segs[i].channels = if mic_n > 0 && sys_n > 0 { 2 } else { 1 }
@@ -472,30 +476,30 @@ pub fn clip_note_audio(spec: ClipSpec, note: MeetingNote) -> ClipMeta needs { st
     if !note.recordings.is_empty() {
         let known_samples: u64 = 0
         for r in note.recordings { known_samples += r.effective_samples() }
-        let known_sec = (known_samples / CLIP_SAMPLE_RATE).to_u32()
+        let known_sec = whole_seconds(known_samples)
         if note.duration_sec > known_sec {
             prefix_frames = (note.duration_sec - known_sec).to_u64() * CLIP_SAMPLE_RATE
         }
     }
 
+    let req_start = std.f64.round(spec.r#from * CLIP_SAMPLE_RATE.to_f64()).to_u64()
+    let req_end = std.f64.round(spec.to * CLIP_SAMPLE_RATE.to_f64()).to_u64()
+
     let temps: Vec<str> = []
     let cursor = prefix_frames
     let last_idx = segs.len() - 1
     for i in 0u64..segs.len() {
-        // Probe the last recording (and any recording with unknown duration) so we never truncate its end.
-        if i == last_idx || segs[i].recorded_samples == 0 {
+        // A known length places a recording without opening it. The last one is opened when the clip reaches
+        // past that length: old notes only kept whole seconds, and its tail must not be cut off.
+        let known = segs[i].recorded_samples
+        let probe = !segs[i].missing && (known == 0 || (i == last_idx && req_end > cursor + known))
+        if probe {
             match (try ensure_wav_ready(mut segs[i], mut temps)) {
                 .Ok(_) => {}
                 .Err(e) => { cleanup_temps(temps.view_of()); fail e }
             }
         }
-        let slot_len = if i == last_idx {
-            segs[i].actual_frames
-        } else if segs[i].recorded_samples > 0 {
-            segs[i].recorded_samples
-        } else {
-            segs[i].actual_frames
-        }
+        let slot_len = if probe { segs[i].actual_frames } else { known }
         segs[i].slot_start = cursor
         segs[i].slot_end = cursor + slot_len
         cursor += slot_len
@@ -508,8 +512,6 @@ pub fn clip_note_audio(spec: ClipSpec, note: MeetingNote) -> ClipMeta needs { st
         fail ClipError { why: "'${note.title}' has no audio" }
     }
 
-    let req_start = std.f64.round(spec.r#from * CLIP_SAMPLE_RATE.to_f64()).to_u64()
-    let req_end = std.f64.round(spec.to * CLIP_SAMPLE_RATE.to_f64()).to_u64()
     if req_end <= req_start {
         cleanup_temps(temps.view_of())
         fail ClipError { why: "clip duration is too short" }
@@ -528,6 +530,10 @@ pub fn clip_note_audio(spec: ClipSpec, note: MeetingNote) -> ClipMeta needs { st
     let out_ch: u64 = 1
     for i in 0u64..segs.len() {
         if segs[i].slot_end <= req_start || segs[i].slot_start >= req_end { continue }
+        if segs[i].missing {
+            cleanup_temps(temps.view_of())
+            fail ClipError { why: "audio for recording '${segs[i].rec_id}' is missing" }
+        }
         match (try ensure_wav_ready(mut segs[i], mut temps)) {
             .Ok(_) => {}
             .Err(e) => { cleanup_temps(temps.view_of()); fail e }

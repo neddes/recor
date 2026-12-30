@@ -480,6 +480,9 @@ test "call titles extract meeting names, strip browser noise and fall back safel
     assert(best_call_title(["Huddle - #engineering - Slack"], "Slack Huddle") == "Slack Huddle - #engineering")
     // Unrelated browser tabs fall back rather than inventing a bogus title.
     assert(best_call_title(["Inbox - Gmail - Google Chrome", "Meeting notes - Google Docs - Google Chrome"], "Call in Google Chrome") == "Call in Google Chrome")
+    assert(best_call_title(["Technically speaking - Blog - Google Chrome", "How to run a meeting - Google Chrome", "Walking around Rome - Safari"], "Call in Google Chrome") == "Call in Google Chrome")
+    let long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaéé overleg - Audio playing"
+    assert(best_call_title([long], "x").starts_with("aaaa"))
     // Updating title when browser finishes loading a meeting name while same app stays active.
     let d = MeetingDetectState { active: true, app_name: "Google Chrome", meeting_title: "Call in Google Chrome" }
     let _ = note_call(mut d, "Google Chrome", "Weekly Product Sync")
@@ -509,48 +512,69 @@ test "deduplicate_transcript hides overlapping echo but keeps short replies, dif
     assert(out[6].speaker == "Me" && out[6].start_sec == 49.0f32)
 }
 
-test "is_mic_segment_echo detects delayed and filtered echo while preserving double-talk and clean mic" {
-    // 2.5 seconds of amplitude-modulated pseudo-speech on sys.
-    let n: u64 = 40000
-    let sys = Vec.with_capacity<f32>(n)
-    for i in 0u64..n {
-        let t = i.to_f64() / 16000.0
-        let env = 0.5 + 0.5 * std.f64.sin(2.0 * std.f64.PI * 2.5 * t)
-        let sig = env * (0.30 * std.f64.sin(2.0 * std.f64.PI * 220.0 * t) + 0.15 * std.f64.sin(2.0 * std.f64.PI * 510.0 * t))
-        sys.push(sig.to_f32())
-    }
-    // Pure delayed quieter echo (delay = 960 samples = 60ms, gain = 0.22).
-    let mic_echo = Vec.filled<f32>(n, 0.0f32)
-    for i in 960u64..n { mic_echo[i] = sys[i - 960] * 0.22f32 }
-    assert(is_mic_segment_echo(mic_echo.view_of(), sys.view_of(), 0, "Dit is een langere Nederlandse zin."))
-    // Short utterance (< 3 words) is never dropped even if correlated.
-    assert(!is_mic_segment_echo(mic_echo.view_of(), sys.view_of(), 0, "Ja, oké."))
+test "deduplicate_transcript hides only the echoed sentences of a paragraph" {
+    let lines: Vec<TranscriptLine> = [
+        TranscriptLine { speaker: "Other", text: "We gaan morgen om tien uur het ontwerp bespreken met het hele team.", start_sec: 10.0f32, end_sec: 15.0f32 },
+        // one paragraph: echo, then my own words
+        TranscriptLine { speaker: "Me", text: "We gaan morgen om tien uur het ontwerp bespreken met hele team. Morgen kan ik niet, ik zit dan in Utrecht.", start_sec: 10.2f32, end_sec: 19.0f32 },
+        // confirming by repeating, right after the question
+        TranscriptLine { speaker: "Other", text: "Zullen we maandag om negen uur afspreken?", start_sec: 30.0f32, end_sec: 33.0f32 },
+        TranscriptLine { speaker: "Me", text: "Ja, maandag om negen uur.", start_sec: 33.3f32, end_sec: 34.8f32 },
+        // same subject and the same small words, at the same time, in a long monologue
+        TranscriptLine { speaker: "Other", text: "Ik denk dat we het voorstel voor de klant in de loop van de week nog een keer goed moeten bekijken, want er staan een paar dingen in die volgens mij niet kloppen met wat we hebben afgesproken.", start_sec: 50.0f32, end_sec: 62.0f32 },
+        TranscriptLine { speaker: "Me", text: "Volgens mij heb ik dat voorstel al naar de klant gestuurd.", start_sec: 55.0f32, end_sec: 58.0f32 },
+    ]
+    let out = deduplicate_transcript(lines.view_of())
+    assert(out.len() == 6)
+    assert(out[1].text == "Morgen kan ik niet, ik zit dan in Utrecht.")
+    assert(out[3].text == "Ja, maandag om negen uur.")
+    assert(out[5].text == lines[5].text)
+    assert(lines[1].text.starts_with("We gaan"))
+}
 
-    // Filtered + two-reflection reverberant echo (low-pass + 55ms + 72ms).
-    let mic_filt = Vec.filled<f32>(n, 0.0f32)
-    let lp = 0.0f32
-    for i in 0u64..n {
-        let e1 = if i >= 880 { sys[i - 880] * 0.20f32 } else { 0.0f32 }
-        let e2 = if i >= 1152 { sys[i - 1152] * 0.07f32 } else { 0.0f32 }
-        lp = 0.65f32 * lp + 0.35f32 * (e1 + e2)
-        mic_filt[i] = lp
+test "a clip needs only the recordings it covers, and one under a second keeps its place" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all(audio_dir("/h"))?
+            write_pcm_wav_new("/h/.config/recor/audio/r1.wav", 1, 16000, Vec.filled<f32>(8000, 0.1f32).view_of())?
+            write_pcm_wav_new("/h/.config/recor/audio/r2.wav", 1, 16000, Vec.filled<f32>(32000, 0.2f32).view_of())?
+            let n = MeetingNote { id: "n1" }
+            add_recording(mut n, NoteRecording { id: "r1", seconds: 1, samples: 8000 }, [])
+            assert(n.duration_sec == 1)
+            let one = clip_note_audio(ClipSpec { home: "/h", out_path: "/h/one.wav", r#from: 0.0, to: 0.5 }, n)?
+            assert(one.duration == 0.5)
+            add_recording(mut n, NoteRecording { id: "r2", seconds: 2, samples: 32000 }, [TranscriptLine { text: "x", start_sec: 0.0f32, end_sec: 1.0f32 }])
+            assert(n.transcript[0].start_sec == 0.5f32 && n.duration_sec == 2)
+            // r3's audio is gone: the others can still be cut, a range that needs it can't
+            add_recording(mut n, NoteRecording { id: "r3", seconds: 2, samples: 32000 }, [])
+            let two = clip_note_audio(ClipSpec { home: "/h", out_path: "/h/two.wav", r#from: 0.5, to: 2.5 }, n)?
+            assert(two.duration == 2.0)
+            assert(std.f32.abs(tinyasr.read_wav_16k("/h/two.wav")?[0] - 0.2f32) < 0.001f32)
+            assert((try clip_note_audio(ClipSpec { home: "/h", out_path: "/h/no.wav", r#from: 2.0, to: 3.0 }, n)).is_err())
+            assert(!std.sys.Fs.exists("/h/no.wav")?)
+        }
     }
-    assert(is_mic_segment_echo(mic_filt.view_of(), sys.view_of(), 0, "Dit is een langere Nederlandse zin."))
+}
 
-    // Clean mic with silent sys -> never dropped.
-    let silent = Vec.filled<f32>(n, 0.0f32)
-    assert(!is_mic_segment_echo(sys.view_of(), silent.view_of(), 0, "Dit is een langere Nederlandse zin."))
-
-    // Double-talk: independent near-end voice talking over echo -> never dropped.
-    let mic_dt = Vec.with_capacity<f32>(n)
-    for i in 0u64..n {
-        let t = i.to_f64() / 16000.0
-        let env2 = 0.5 + 0.5 * std.f64.cos(2.0 * std.f64.PI * 3.7 * t)
-        let near = env2 * 0.25 * std.f64.sin(2.0 * std.f64.PI * 347.0 * t)
-        let ec = if i >= 960 { sys[i - 960].to_f64() * 0.22 } else { 0.0 }
-        mic_dt.push((near + ec).to_f32())
+test "vocabulary leaves ordinary words and other names alone" {
+    let vocab: [str; 9] = ["Schouten", "Timmer", "Brouwer", "Mulder", "Visser", "Hendriks", "Kranenburg", "Zilvermeer", "Kubernetes"]
+    let same: [str; 9] = [
+        "De spelers schoten op doel en de schutten stonden open.",
+        "Schoten er veel mensen? Schorten hangen in de kast.",
+        "Zet een timer op tien minuten. Timer staat aan.",
+        "De bouwer is milder dan de viezer man.",
+        "Er is zilver meer dan goud, en een kranen burg.",
+        "Vraag het aan Hendrik of aan de Brouwers.",
+        "\"Schoten\" is een dorp.",
+        "Het weer is milder.",
+        "Bouwer: we beginnen maandag.",
+    ]
+    for t in same {
+        let (got, changed) = apply_vocab_corrections(t, vocab)
+        assert(!changed && got == t)
     }
-    assert(!is_mic_segment_echo(mic_dt.view_of(), sys.view_of(), 0, "Ik stuur het voorstel vanmiddag door."))
+    let (a, _) = apply_vocab_corrections("Ik sprak met Schoutten over cubernetes en Kranen burg.", vocab)
+    assert(a == "Ik sprak met Schouten over Kubernetes en Kranenburg.")
 }
 
 test "config set validates language, booleans, beam width and template" {
