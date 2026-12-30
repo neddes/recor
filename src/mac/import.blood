@@ -46,6 +46,18 @@ pub fn wav_file(path: str, copy: str) -> WavFile needs { std.sys.Fs, std.sys.Pro
     WavFile { path: copy.clone(), copied: true }
 }
 
+/// Decodes any audio file macOS can read to 16 kHz 16-bit PCM WAV, preserving channels.
+pub fn decode_to_wav_16k(src: str, dst: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/afconvert")
+    cmd.args = ["-f", "WAVE", "-d", "LEI16@16000", src.clone(), dst.clone()]
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if ran is .None {
+        let _ = try_remove_file(dst)
+        return false
+    }
+    true
+}
+
 pub fn WavFile.done(w: WavFile) needs { std.sys.Fs } { if w.copied { let _ = macui.try_remove_file(w.path) } }
 
 pub fn file_name(path: str) -> str { std.path.file_name(path) catch { std.NotFound { .. } => path.clone() } }

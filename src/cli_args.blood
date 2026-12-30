@@ -1,0 +1,346 @@
+namespace recor
+
+// Shared CLI request struct, strict argument parsing, JSON formatting and command help.
+// Used by both the macOS binary and the headless Linux build.
+
+@derive(std.Json)
+pub struct CliReq {
+    pub cmd: str = ""
+    pub sub: str = ""
+    pub arg1: str = ""
+    pub arg2: str = ""
+    pub lang: str = ""
+    pub template: str = ""
+    pub title: str = ""
+    pub beam: u32 = 4
+    pub json_out: bool = false
+    pub no_wait: bool = false
+    pub r#from: str = ""
+    pub to: str = ""
+    pub duration: str = ""
+    pub output: str = ""
+    pub today: bool = false
+    pub fuzzy: bool = false
+    pub deduplicate: bool = false
+    pub raw: bool = false
+    pub help: bool = false
+}
+
+@derive(std.Json)
+pub struct ErrorReply {
+    pub ok: bool = false
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct HelpReply {
+    pub ok: bool = true
+    pub usage: str = ""
+}
+
+pub struct CliArgError { pub why: str }
+
+pub fn pretty_json<T: std.Json>(v: T) -> str {
+    let flat = std.json.encode(v)
+    let nice = std.json.format_pretty(flat) catch { std.json.Bad { .. } => flat.clone() }
+    "$nice\n"
+}
+
+pub fn err_out(msg: str, as_json: bool) -> (u8, str) {
+    if as_json { (1, pretty_json(ErrorReply { error: msg.clone() })) } else { (1, "recor: $msg\n") }
+}
+
+pub fn help_out(text: str, as_json: bool) -> (u8, str) {
+    if as_json { (0, pretty_json(HelpReply { usage: text.clone() })) } else { (0, text.clone()) }
+}
+
+pub fn usage_text() -> str {
+    """
+        Recor: a meeting notepad that transcribes calls locally
+
+        Shortcuts (macOS): ⌃⌥R start or stop recording, ⌃⌥E show Recor (in any app)
+
+          recor                                       Open Recor (macOS)
+          recor status                                What it is doing, and which app is in a call
+          recor record start ["<title>"] [--lang auto|en|nl|…]
+          recor record stop [--no-wait]               Stop, wait for the transcript and print the note
+          recor open [<note-id>]                      Bring Recor to the front (macOS)
+          recor prompt show ["<title>"] | dismiss     The "meeting detected" pill (macOS)
+          recor import <audio file> [--title "<title>"] [--lang auto|en|nl|…] [--no-wait]
+                                                      Make a note of it and print its transcript
+          recor transcribe <audio file> [--lang auto|en|nl|…] [--beam 1-8]
+                                                      Only print the text
+          recor notes list [--today]                  List notes (newest first)
+          recor notes latest [--deduplicate]          Show the most recent note
+          recor notes show <id> [--deduplicate]       Show a note (Markdown or JSON)
+          recor notes new "<title>"                   Create a blank note
+          recor notes search "<query>" [--fuzzy]      Search titles, notes and transcripts
+          recor notes export <id> [--deduplicate]     Export a note as Markdown
+          recor notes audio <id>                      List a note's audio files
+          recor notes clip <id> --from <t> (--duration <d> | --to <t>) --output <path>
+                                                      Save a playable PCM WAV excerpt
+          recor enhance [<note-id>] [--template general|customer|one_on_one|standup]
+          recor ask "<question>" [--note <id>]
+          recor models list | download <pack>
+          recor config [get | set <key> <value> | reset]
+          recor vocab [list | add "<term>" | remove "<term>" | clear]
+
+        Every command takes --json and --help. `record`, `open` and `prompt` open Recor when it isn't running.
+        `ask --note` looks at that note only; without it, at the newest one and the archive.
+        An audio file is a WAV, M4A, MP3, FLAC, AIFF, CAF, Ogg or Opus file, or an MP4 or MOV video.
+        """
+}
+
+pub fn command_help(cmd: str, sub: str) -> str {
+    if cmd == "notes" {
+        if sub == "list" {
+            return "usage: recor notes list [--today] [--json]\n\nList saved notes, newest first. --today filters to today's local date.\n"
+        }
+        if sub == "latest" {
+            return "usage: recor notes latest [--deduplicate] [--raw] [--json]\n\nShow the most recent note. --deduplicate hides likely echo lines in output only.\n"
+        }
+        if sub == "show" {
+            return "usage: recor notes show <id> [--deduplicate] [--raw] [--json]\n\nShow a note. --deduplicate hides likely echo duplicates without altering the saved note.\n"
+        }
+        if sub == "new" {
+            return "usage: recor notes new [\"<title>\"] [--json]\n\nCreate a new blank note and print its id.\n"
+        }
+        if sub == "search" {
+            return "usage: recor notes search \"<query>\" [--fuzzy] [--json]\n\nSearch notes across titles, own notes, enhanced notes and transcripts.\n--fuzzy tolerates misheard names, ranks matches and returns snippets with timestamps.\n"
+        }
+        if sub == "export" {
+            return "usage: recor notes export <id> [--deduplicate] [--raw] [--json]\n\nExport a note as Markdown.\n"
+        }
+        if sub == "audio" {
+            return "usage: recor notes audio <id> [--json]\n\nList the audio files belonging to a note.\n"
+        }
+        if sub == "clip" {
+            return "usage: recor notes clip <id> --from <time> (--duration <time> | --to <time>) --output <path> [--json]\n\nExtract a playable 16 kHz PCM WAV clip on the transcript's clock.\nTimes accept seconds (425, 12.5), MM:SS (07:05) or HH:MM:SS (1:07:05).\nRefuses to overwrite an existing --output file and never prints audio bytes.\n"
+        }
+        return """
+            usage: recor notes <subcommand> [options]
+
+              list [--today]                  List saved notes (newest first)
+              latest [--deduplicate]          Show the most recent note
+              show <id> [--deduplicate]       Show a note
+              new ["<title>"]                 Create a new blank note
+              search "<query>" [--fuzzy]      Search titles, notes and transcripts
+              export <id> [--deduplicate]     Export a note as Markdown
+              audio <id>                      List a note's audio files
+              clip <id> --from <t> (--duration <d> | --to <t>) --output <path>
+                                              Extract a playable PCM WAV clip
+
+            Run `recor notes <subcommand> --help` for details.
+            """
+    }
+    if cmd == "record" {
+        if sub == "start" {
+            return "usage: recor record start [\"<title>\"] [--lang auto|en|nl|…] [--json]\n\nStart recording into a new note.\n"
+        }
+        if sub == "stop" {
+            return "usage: recor record stop [--no-wait] [--json]\n\nStop the active recording, finish transcription and print the note.\n"
+        }
+        return "usage: recor record start [\"<title>\"] [--lang auto|en|nl|…] | stop [--no-wait] [--json]\n"
+    }
+    if cmd == "import" {
+        return "usage: recor import <audio file> [--title \"<title>\"] [--lang auto|en|nl|…] [--beam 1-8] [--no-wait] [--json]\n\nTranscribe an audio or video file into a new note.\n"
+    }
+    if cmd == "transcribe" {
+        return "usage: recor transcribe <audio file> [--lang auto|en|nl|…] [--beam 1-8] [--json]\n\nTranscribe an audio or video file and print only the text.\n"
+    }
+    if cmd == "status" {
+        return "usage: recor status [--json]\n\nShow what Recor is doing, active sources and detected calls.\n"
+    }
+    if cmd == "open" {
+        return "usage: recor open [<note-id>] [--json]\n\nBring Recor to the front, optionally opening a note.\n"
+    }
+    if cmd == "prompt" {
+        return "usage: recor prompt show [\"<title>\"] | dismiss [--json]\n\nShow or dismiss the menu-bar meeting prompt pill.\n"
+    }
+    if cmd == "enhance" {
+        return "usage: recor enhance [<note-id>] [--template general|customer|one_on_one|standup|interview] [--json]\n\nGenerate enhanced notes with the configured AI service.\n"
+    }
+    if cmd == "ask" {
+        return "usage: recor ask \"<question>\" [--note <id>] [--json]\n\nAsk a question about the newest note and archive, or one note with --note.\n"
+    }
+    if cmd == "models" {
+        return "usage: recor models list | download <pack> [--json]\n\nList or download local TinyASR speech model packs.\n"
+    }
+    if cmd == "config" {
+        return "usage: recor config [get | set <key> <value> | reset] [--json]\n\nInspect, update or reset Recor settings.\nKeys: language, mixed_languages, beam_width, default_template, detect_meetings, auto_enhance_on_stop.\n"
+    }
+    if cmd == "vocab" {
+        return "usage: recor vocab [list | add \"<term>\" | remove \"<term>\" | clear] [--json]\n\nManage your local vocabulary of names, companies and technical terms.\n"
+    }
+    usage_text()
+}
+
+priv fn flag_takes_value(flag: str) -> bool {
+    flag == "--lang" || flag == "--title" || flag == "--template" || flag == "--note"
+        || flag == "--beam" || flag == "--from" || flag == "--to" || flag == "--duration" || flag == "--output"
+}
+
+priv fn is_known_bool_flag(flag: str) -> bool {
+    flag == "--json" || flag == "--no-wait" || flag == "--today" || flag == "--fuzzy"
+        || flag == "--deduplicate" || flag == "--raw" || flag == "--help" || flag == "-h"
+}
+
+priv fn validate_flag_for_cmd(cmd: str, sub: str, flag: str) fails { CliArgError } {
+    if flag == "--json" || flag == "--help" || flag == "-h" { return }
+    let ok = if cmd == "notes" {
+        let s = if sub.is_empty() { "list" } else { sub.clone() }
+        (flag == "--today" && s == "list")
+            || (flag == "--fuzzy" && s == "search")
+            || ((flag == "--deduplicate" || flag == "--raw") && (s == "show" || s == "latest" || s == "export"))
+            || ((flag == "--from" || flag == "--to" || flag == "--duration" || flag == "--output") && s == "clip")
+    } else if cmd == "record" {
+        (flag == "--lang" && sub == "start") || (flag == "--no-wait" && sub == "stop")
+    } else if cmd == "import" {
+        flag == "--lang" || flag == "--title" || flag == "--beam" || flag == "--no-wait"
+    } else if cmd == "transcribe" {
+        flag == "--lang" || flag == "--beam"
+    } else if cmd == "enhance" {
+        flag == "--template"
+    } else if cmd == "ask" {
+        flag == "--note"
+    } else {
+        false
+    }
+    if !ok {
+        let where = if sub.is_empty() { cmd.clone() } else { "$cmd $sub" }
+        fail CliArgError { why: "unsupported option '$flag' for $where" }
+    }
+}
+
+priv fn has_grouped_sub(cmd: str) -> bool {
+    cmd == "notes" || cmd == "models" || cmd == "record" || cmd == "prompt" || cmd == "config" || cmd == "vocab"
+}
+
+/// Parses and validates CLI arguments strictly. Unknown options and bad values always fail.
+pub fn parse_cli_args(args: [str]) -> CliReq fails { CliArgError } {
+    if args.is_empty() { return CliReq {} }
+    let cmd = args[0]
+    let req = CliReq { cmd: cmd.clone() }
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        req.help = true
+        for a in args { if a == "--json" { req.json_out = true } }
+        return req
+    }
+
+    let pos: Vec<str> = []
+    let seen_flags: Vec<str> = []
+    let after_sep = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if !after_sep && a == "--" {
+            after_sep = true
+            continue
+        }
+        if !after_sep && (a == "-h" || a == "--help") {
+            req.help = true
+            continue
+        }
+        if !after_sep && a == "--json" {
+            req.json_out = true
+            continue
+        }
+        if !after_sep && a.starts_with("-") && a != "-" {
+            if is_known_bool_flag(a) {
+                seen_flags.push(a.clone())
+                if a == "--no-wait" { req.no_wait = true }
+                else if a == "--today" { req.today = true }
+                else if a == "--fuzzy" { req.fuzzy = true }
+                else if a == "--deduplicate" { req.deduplicate = true }
+                else if a == "--raw" { req.raw = true }
+                continue
+            }
+            if flag_takes_value(a) {
+                seen_flags.push(a.clone())
+                let allow_dash_val = a == "--from" || a == "--to" || a == "--duration"
+                if i >= args.len() || args[i].starts_with("--") || (!allow_dash_val && args[i].starts_with("-") && args[i] != "-") {
+                    fail CliArgError { why: "missing value for $a" }
+                }
+                let v = args[i]
+                i += 1
+                if v.trim().is_empty() && a != "--title" {
+                    fail CliArgError { why: "missing value for $a" }
+                }
+                if a == "--lang" { req.lang = v.clone() }
+                else if a == "--title" { req.title = v.clone() }
+                else if a == "--template" { req.template = v.clone() }
+                else if a == "--note" { req.arg2 = v.clone() }
+                else if a == "--from" { req.r#from = v.clone() }
+                else if a == "--to" { req.to = v.clone() }
+                else if a == "--duration" { req.duration = v.clone() }
+                else if a == "--output" { req.output = v.clone() }
+                else if a == "--beam" {
+                    let parsed: Option<u64> = try std.num.parse_u64(v)
+                    let n = parsed ?? 0u64
+                    if n < 1 || n > 8 { fail CliArgError { why: "--beam must be an integer from 1 to 8" } }
+                    req.beam = n.to_u32()
+                }
+                continue
+            }
+            fail CliArgError { why: "unknown option '$a'" }
+        }
+        pos.push(a.clone())
+    }
+
+    if has_grouped_sub(cmd) {
+        if pos.len() >= 1 { req.sub = pos[0].clone() }
+        if pos.len() >= 2 { req.arg1 = pos[1].clone() }
+        if pos.len() >= 3 { req.arg2 = pos[2].clone() }
+        if req.sub == "help" {
+            req.help = true
+            req.sub = req.arg1.clone()
+            return req
+        }
+    } else {
+        if pos.len() >= 1 { req.arg1 = pos[0].clone() }
+        if pos.len() >= 2 && req.arg2.is_empty() { req.arg2 = pos[1].clone() }
+    }
+
+    if req.help { return req }
+
+    for f in seen_flags { validate_flag_for_cmd(req.cmd, req.sub, f)? }
+
+    let extra_pos = if has_grouped_sub(cmd) {
+        let max_p: u64 = if cmd == "notes" {
+            let s = if req.sub.is_empty() { "list" } else { req.sub.clone() }
+            if s == "list" || s == "latest" { 1 } else { 2 }
+        } else if cmd == "models" {
+            if req.sub == "download" { 2 } else { 1 }
+        } else if cmd == "record" {
+            if req.sub == "start" { 2 } else { 1 }
+        } else if cmd == "prompt" {
+            if req.sub == "show" { 2 } else { 1 }
+        } else if cmd == "config" {
+            if req.sub == "set" { 3 } else { 1 }
+        } else if cmd == "vocab" {
+            if req.sub == "add" || req.sub == "remove" { 2 } else { 1 }
+        } else { 2 }
+        pos.len() > max_p
+    } else {
+        let max_p: u64 = if cmd == "status" { 0 } else if cmd == "import" || cmd == "transcribe" || cmd == "enhance" || cmd == "open" || cmd == "self-shot" { 1 } else if cmd == "ask" { 1 } else { 2 }
+        pos.len() > max_p
+    }
+    if extra_pos {
+        let where = if req.sub.is_empty() { req.cmd.clone() } else { "${req.cmd} ${req.sub}" }
+        fail CliArgError { why: "unexpected argument for $where" }
+    }
+
+    if req.cmd == "notes" && req.sub == "search" && req.arg1.trim().is_empty() {
+        fail CliArgError { why: "provide text to search for" }
+    }
+    if req.cmd == "notes" && req.sub == "clip" {
+        if req.arg1.trim().is_empty() { fail CliArgError { why: "missing note id (usage: recor notes clip <id> --from <t> --duration <d> --output <path>)" } }
+        if req.r#from.trim().is_empty() { fail CliArgError { why: "--from is required" } }
+        if !req.to.is_empty() && !req.duration.is_empty() { fail CliArgError { why: "use either --to or --duration, not both" } }
+        if req.to.is_empty() && req.duration.is_empty() { fail CliArgError { why: "specify --duration or --to" } }
+        if req.output.trim().is_empty() { fail CliArgError { why: "--output is required" } }
+    }
+
+    req
+}

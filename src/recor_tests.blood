@@ -327,3 +327,78 @@ test "an import that was cut off is cleared, a recording never" {
         }
     }
 }
+
+test "parse_time_sec handles seconds, MM:SS and HH:MM:SS and rejects bad input" {
+    assert(parse_time_sec("0")? == 0.0)
+    assert(parse_time_sec("425")? == 425.0)
+    assert(parse_time_sec("12.5")? == 12.5)
+    assert(parse_time_sec("07:05")? == 425.0)
+    assert(parse_time_sec("75:30")? == 4530.0)
+    assert(parse_time_sec("1:07:05")? == 4025.0)
+    assert(parse_time_sec("00:01:02.5")? == 62.5)
+    assert((try parse_time_sec("")).is_err())
+    assert((try parse_time_sec("-5")).is_err())
+    assert((try parse_time_sec("07:60")).is_err())
+    assert((try parse_time_sec("1:60:00")).is_err())
+    assert((try parse_time_sec("1:2:3:4")).is_err())
+    assert((try parse_time_sec("abc")).is_err())
+}
+
+test "clip_note_audio extracts exact samples across multiple recordings and refuses bad inputs" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            // Two recordings with fractional seconds: rec-1 is 1.5s (24000 samples) at +0.25,
+            // rec-2 is 1.5s (24000 samples) at -0.50 on mic and +0.50 on sys (stereo).
+            assert(save_recording("/h", Recording { id: "rec-1", note_id: "n1", sealed: true }))
+            assert(write_channel("/h", "rec-1", REC_MIC, 0, Vec.filled<f32>(24000, 0.25f32).view_of()))
+            assert(seal_channel("/h", "rec-1", REC_MIC))
+
+            // Put rec-1 away as kept wav, leave rec-2 un-put-away in recordings/ to test both paths.
+            std.sys.Fs.make_dir_all(audio_dir("/h"))?
+            assert(join_channels("/h", "rec-1", "/h/.config/recor/audio/rec-1.wav")?)
+            assert(remove_recording("/h", "rec-1"))
+
+            assert(save_recording("/h", Recording { id: "rec-2", note_id: "n1", sealed: true }))
+            assert(write_channel("/h", "rec-2", REC_MIC, 0, Vec.filled<f32>(24000, -0.5f32).view_of()))
+            assert(write_channel("/h", "rec-2", REC_SYS, 0, Vec.filled<f32>(24000, 0.5f32).view_of()))
+            assert(seal_channel("/h", "rec-2", REC_MIC) && seal_channel("/h", "rec-2", REC_SYS))
+
+            let note = MeetingNote { id: "n1", title: "Multi" }
+            add_recording(mut note, NoteRecording { id: "rec-1", seconds: 1, samples: 24000 }, [TranscriptLine { text: "first", start_sec: 0.5f32, end_sec: 1.0f32 }])
+            add_recording(mut note, NoteRecording { id: "rec-2", seconds: 1, samples: 24000 }, [TranscriptLine { text: "second", start_sec: 0.5f32, end_sec: 1.0f32 }])
+            // Second recording starts at exact 1.5s, so no drift from floor(1.5)=1.
+            assert(std.f32.abs(note.transcript[1].start_sec - 2.0f32) < 0.001f32)
+
+            // Clip crossing from rec-1 (1.0..1.5) into rec-2 (1.5..2.0).
+            let meta = clip_note_audio(ClipSpec { home: "/h", out_path: "/h/cross.wav", r#from: 1.0, to: 2.0 }, note)?
+            assert(meta.channels == 2 && meta.sample_rate == 16000)
+            assert(std.f64.abs(meta.duration - 1.0) < 0.002)
+            let json = pretty_json(meta)
+            assert(json.contains("\"from\":"))
+
+            // Verify PCM file size (44 + 16000 frames * 2 ch * 2 bytes = 64044) and samples.
+            let st = std.sys.Fs.stat("/h/cross.wav")?
+            assert(st.len == 44 + 16000 * 4)
+            let mono_avg = tinyasr.read_wav_16k("/h/cross.wav")?
+            assert(mono_avg.len() == 16000)
+            // First half (rec-1 mono upmixed to L=R=+0.25 -> avg +0.25); second half (rec-2 stereo: L=-0.2, R=+0.2 -> avg 0.0).
+            assert(std.f32.abs(mono_avg[100] - 0.25f32) < 0.002f32)
+            assert(std.f32.abs(mono_avg[10000]) < 0.002f32)
+
+            // Never overwrite an existing file.
+            assert((try clip_note_audio(ClipSpec { home: "/h", out_path: "/h/cross.wav", r#from: 0.0, to: 1.0 }, note)).is_err())
+            // Out of range, reversed, negative.
+            assert((try clip_note_audio(ClipSpec { home: "/h", out_path: "/h/bad1.wav", r#from: 2.0, to: 4.0 }, note)).is_err())
+            assert((try clip_note_audio(ClipSpec { home: "/h", out_path: "/h/bad2.wav", r#from: 2.0, to: 1.0 }, note)).is_err())
+            assert((try clip_note_audio(ClipSpec { home: "/h", out_path: "/h/bad3.wav", r#from: -1.0, to: 1.0 }, note)).is_err())
+            // Existing note JSON without `samples` still loads.
+            let legacy = std.json.decode<NoteRecording>("{\"id\":\"rec-1\",\"seconds\":10}")?
+            assert(legacy.id == "rec-1" && legacy.seconds == 10 && legacy.samples == 0 && legacy.effective_samples() == 160000)
+
+            // Single recording whose `seconds` was rounded down (1s stored, 1.5s actual) allows clipping into the tail.
+            let single = MeetingNote { id: "n2", title: "Single", duration_sec: 1, recordings: [NoteRecording { id: "rec-1", seconds: 1 }] }
+            let tail = clip_note_audio(ClipSpec { home: "/h", out_path: "/h/tail.wav", r#from: 1.0, to: 1.5 }, single)?
+            assert(tail.channels == 1 && std.f64.abs(tail.duration - 0.5) < 0.002)
+        }
+    }
+}

@@ -956,6 +956,7 @@ priv struct Outcome {
     pub lines: Vec<TranscriptLine> = []
     pub language: str = "en"
     pub seconds: u32 = 0         // 0 only when there is no sound at all
+    pub samples: u64 = 0
     pub error: str = ""
 }
 
@@ -1089,7 +1090,7 @@ priv fn follow_recording(home: str, rec: Recording) -> Outcome needs { std.sys.E
             let spoken = spoken_languages(lines.view_of())
             let samples = std.num.max(size[0], size[1])
             let seconds = if samples == 0 { 0u32 } else { std.num.max(1u64, samples / 16000).to_u32() }
-            return Outcome { lines: merge_lines(lines.view_of()), language: if spoken.is_empty() { lang } else { spoken[0].clone() }, seconds }
+            return Outcome { lines: merge_lines(lines.view_of()), language: if spoken.is_empty() { lang } else { spoken[0].clone() }, seconds, samples }
         }
     }
 }
@@ -1197,7 +1198,7 @@ priv fn save_transcript(home: str, rec: Recording, out: Outcome) -> bool needs {
         .Missing => MeetingNote { id: rec.note_id.clone(), title: "Recovered Meeting", created_at: rec.started_at.clone() }
         .Unreadable => return false
     }
-    add_recording(mut note, NoteRecording { id: rec.id.clone(), seconds: out.seconds }, out.lines.view_of())
+    add_recording(mut note, NoteRecording { id: rec.id.clone(), seconds: out.seconds, samples: out.samples }, out.lines.view_of())
     if !out.lines.is_empty() { note.language = out.language.clone() }
     note.updated_at = now_iso()
     write_note(home, note)

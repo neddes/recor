@@ -9,78 +9,9 @@ priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
     0
 }
 
-@derive(std.Json)
-priv struct HelpReply {
-    pub ok: bool = true
-    pub usage: str = ""
-}
-
-priv fn usage_text() -> str {
-    """
-        Recor: a meeting notepad that transcribes calls on this Mac
-
-        Shortcuts: ⌃⌥R start or stop recording, ⌃⌥E show Recor (in any app)
-
-          recor                                       Open Recor
-          recor status                                What it is doing, and which app is in a call
-          recor record start ["<title>"] [--lang auto|en|nl|…]
-          recor record stop [--no-wait]               Stop, wait for the transcript and print the note
-          recor open [<note-id>]                      Bring Recor to the front
-          recor prompt show ["<title>"] | dismiss     The "meeting detected" pill
-          recor import <audio file> [--title "<title>"] [--lang auto|en|nl|…] [--no-wait]
-                                                      Make a note of it and print its transcript
-          recor transcribe <audio file> [--lang auto|en|nl|…] [--beam 1-8]
-                                                      Only print the text
-          recor notes list | show <id> | new "<title>" | search "<text>" | export <id> | audio <id>
-          recor enhance [<note-id>] [--template general|customer|one_on_one|standup]
-          recor ask "<question>" [--note <id>]
-          recor models list | download <pack>
-          recor config [get | reset]
-
-        Every command takes --json. `record`, `open` and `prompt` open Recor when it isn't running.
-        `ask --note` looks at that note only; without it, at the newest one and the archive.
-        An audio file is a WAV, M4A, MP3, FLAC, AIFF, CAF, Ogg or Opus file, or an MP4 or MOV video.
-        """
-}
-
 priv fn abs_path(cwd: str, p: str) -> str {
     if p.is_empty() || p.starts_with("/") { return p.clone() }
     std.path.normalize(std.path.join(cwd, p))
-}
-
-priv fn parse_cli(args: [str]) -> CliReq {
-    let req = CliReq { cmd: args[0].clone() }
-    let pos: Vec<str> = []
-    let i: u64 = 1
-    while i < args.len() {
-        let a = args[i]
-        if a == "--json" { req.json_out = true }
-        else if a == "--no-wait" { req.no_wait = true }
-        else if a == "--lang" && i + 1 < args.len() { i += 1; req.lang = args[i].clone() }
-        else if a == "--title" && i + 1 < args.len() { i += 1; req.title = args[i].clone() }
-        else if a == "--template" && i + 1 < args.len() { i += 1; req.template = args[i].clone() }
-        else if a == "--note" && i + 1 < args.len() { i += 1; req.arg2 = args[i].clone() }
-        else if a == "--beam" && i + 1 < args.len() {
-            i += 1
-            let b = std.num.parse_u64(args[i]) catch {
-                std.Malformed { .. } => 4u64
-                std.Overflow { .. } => 4u64
-            }
-            req.beam = std.num.clamp(b, 1u64, 8u64).to_u32()
-        } else {
-            pos.push(a.clone())
-        }
-        i += 1
-    }
-    if req.cmd == "notes" || req.cmd == "models" || req.cmd == "record" || req.cmd == "prompt" {
-        if pos.len() >= 1 { req.sub = pos[0].clone() }
-        if pos.len() >= 2 { req.arg1 = pos[1].clone() }
-        if pos.len() >= 3 { req.arg2 = pos[2].clone() }
-    } else {
-        if pos.len() >= 1 { req.arg1 = pos[0].clone() }
-        if pos.len() >= 2 && req.arg2.is_empty() { req.arg2 = pos[1].clone() }
-    }
-    req
 }
 
 pub fn main() -> u8 {
@@ -97,21 +28,33 @@ pub fn main() -> u8 {
             }
             return 0
         }
-        let cmd = args[0]
-        if cmd == "-h" || cmd == "--help" || cmd == "help" {
-            if args.contains("--json") { return write_stdout(pretty_json(HelpReply { usage: usage_text() })) }
-            return write_stdout(usage_text())
+
+        let req = parse_cli_args(args.view_of()) catch {
+            CliArgError { why } => {
+                let (code, body) = err_out(why, args.contains("--json"))
+                let _ = write_stdout(body)
+                return code
+            }
         }
-        if cmd == "config" {
-            let as_json = args.contains("--json")
-            let sub = if args.len() >= 2 && args[1] != "--json" { args[1].clone() } else { "get" }
+        if req.help {
+            let text = if req.cmd == "-h" || req.cmd == "--help" || req.cmd == "help" {
+                usage_text()
+            } else {
+                command_help(req.cmd, req.sub)
+            }
+            let (code, body) = help_out(text, req.json_out)
+            let _ = write_stdout(body)
+            return code
+        }
+        if req.cmd == "config" {
+            let sub = if req.sub.is_empty() { "get" } else { req.sub.clone() }
             if sub != "get" && sub != "reset" {
-                let (code, body) = err_out("unknown config subcommand '$sub' (use get, reset)", as_json)
+                let (code, body) = err_out("unknown config subcommand '$sub' (use get, reset)", req.json_out)
                 let _ = write_stdout(body)
                 return code
             }
             if sub == "reset" && !save_settings(default_settings(recor_home())) {
-                let (code, body) = err_out("couldn't save the settings", as_json)
+                let (code, body) = err_out("couldn't save the settings", req.json_out)
                 let _ = write_stdout(body)
                 return code
             }
@@ -121,13 +64,15 @@ pub fn main() -> u8 {
             return write_stdout(pretty_json(s))
         }
 
-        let req = parse_cli(args.view_of())
         let cwd = ""
         provide { std.sys.FsSys } {
             cwd = std.sys.cwd() catch { std.sys.IoError { .. } => "." }
         }
         if req.cmd == "transcribe" || req.cmd == "import" || req.cmd == "self-shot" {
             req.arg1 = abs_path(cwd, req.arg1)
+        }
+        if req.cmd == "notes" && req.sub == "clip" && !req.output.is_empty() {
+            req.output = abs_path(cwd, req.output)
         }
 
         provide { macui.AppKit, RecorSys, tinyasr.Blas } {

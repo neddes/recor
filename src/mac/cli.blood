@@ -5,20 +5,6 @@ namespace recor
 // in ~/.config/recor and run in the command's own process, so they don't need the app and never hold it up.
 
 @derive(std.Json)
-pub struct CliReq {
-    pub cmd: str = ""
-    pub sub: str = ""
-    pub arg1: str = ""
-    pub arg2: str = ""
-    pub lang: str = ""
-    pub template: str = ""
-    pub title: str = ""
-    pub beam: u32 = 4
-    pub json_out: bool = false
-    pub no_wait: bool = false
-}
-
-@derive(std.Json)
 priv struct TranscribeReply {
     pub ok: bool = true
     pub language: str = ""
@@ -29,12 +15,6 @@ priv struct TranscribeReply {
     pub rtf: f64 = 0.0
     pub text: str = ""
     pub segments: Vec<tinyasr.SegmentResult> = []
-}
-
-@derive(std.Json)
-priv struct ErrorReply {
-    pub ok: bool = false
-    pub error: str = ""
 }
 
 @derive(std.Json)
@@ -440,16 +420,6 @@ pub fn run_cli(req: CliReq) -> (u8, str) needs { std.sys.Stdio, std.sys.Env, std
     (code, body)
 }
 
-pub fn pretty_json<T: std.Json>(v: T) -> str {
-    let flat = std.json.encode(v)
-    let nice = std.json.format_pretty(flat) catch { std.json.Bad { .. } => flat.clone() }
-    "$nice\n"
-}
-
-pub fn err_out(msg: str, as_json: bool) -> (u8, str) {
-    if as_json { (1, pretty_json(ErrorReply { error: msg.clone() })) } else { (1, "recor: $msg\n") }
-}
-
 /// Renders one or more windows centered on a dark obsidian showcase canvas -> PNG file.
 priv fn render_scene_png(windows: [u64], out_path: str, scale: f64) -> str needs { macui.AppKit } {
     let w = 1320.0
@@ -721,7 +691,10 @@ priv fn execute_cli_req(req: CliReq) -> (u8, str) needs { std.sys.Env, std.sys.F
             for f in files { out.push("$f\n") }
             return (0, out)
         }
-        return err_out("unknown notes subcommand '${req.sub}' (use list, show, new, search, export, audio)", req.json_out)
+        if req.sub == "clip" {
+            return cli_notes_clip(home, req)
+        }
+        return err_out("unknown notes subcommand '${req.sub}' (use list, latest, show, new, search, export, audio, clip)", req.json_out)
     }
 
     if req.cmd == "enhance" {

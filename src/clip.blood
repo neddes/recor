@@ -1,0 +1,598 @@
+namespace recor
+
+// Extracting playable PCM WAV clips from a note's audio on the transcript's clock.
+// Shared between macOS (afconvert) and Linux (FFmpeg); WAV sources need no external tool.
+
+pub const CLIP_SAMPLE_RATE: u64 = 16000
+
+pub struct ClipError { pub why: str }
+
+pub struct ClipSpec {
+    pub home: str
+    pub out_path: str
+    pub r#from: f64
+    pub to: f64
+}
+
+@derive(std.Json)
+pub struct ClipMeta {
+    pub ok: bool = true
+    pub path: str = ""
+    pub note_id: str = ""
+    pub r#from: f64 = 0.0
+    pub to: f64 = 0.0
+    pub duration: f64 = 0.0
+    pub channels: u32 = 1
+    pub sample_rate: u32 = 16000
+}
+
+priv fn parse_u64_digits(s: str) -> u64 fails { ClipError } {
+    if s.is_empty() { fail ClipError { why: "invalid time" } }
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c < 48 || c > 57 { fail ClipError { why: "invalid time '$s'" } }
+    }
+    std.num.parse_u64(s) catch {
+        std.Malformed { .. } => fail ClipError { why: "invalid time '$s'" }
+        std.Overflow { .. } => fail ClipError { why: "time value is too large" }
+    }
+}
+
+priv fn parse_nonneg_sec(s: str) -> f64 fails { ClipError } {
+    if s.is_empty() || s.starts_with("-") || s.starts_with("+") {
+        fail ClipError { why: "invalid time '$s'" }
+    }
+    let dots: u64 = 0
+    let digits: u64 = 0
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c == 46 {
+            dots += 1
+            if dots > 1 { fail ClipError { why: "invalid time '$s'" } }
+        } else if c >= 48 && c <= 57 {
+            digits += 1
+        } else {
+            fail ClipError { why: "invalid time '$s'" }
+        }
+    }
+    if digits == 0 { fail ClipError { why: "invalid time '$s'" } }
+    let v = std.num.parse_f64(s) catch { std.Malformed { .. } => fail ClipError { why: "invalid time '$s'" } }
+    if !std.f64.is_finite(v) || v < 0.0 { fail ClipError { why: "invalid time '$s'" } }
+    v
+}
+
+/// Parses seconds ("425", "12.5"), MM:SS ("07:05", "07:05.5") or HH:MM:SS ("1:07:05").
+pub fn parse_time_sec(raw: str) -> f64 fails { ClipError } {
+    let s = raw.trim()
+    if s.is_empty() { fail ClipError { why: "empty time value" } }
+    if s.starts_with("-") { fail ClipError { why: "time cannot be negative ('$s')" } }
+    let parts = s.split(":")
+    if parts.len() == 1 {
+        return parse_nonneg_sec(parts[0])?
+    }
+    if parts.len() == 2 {
+        let mins = parse_u64_digits(parts[0])?
+        let secs = parse_nonneg_sec(parts[1])?
+        if secs >= 60.0 { fail ClipError { why: "seconds must be below 60 in '$s'" } }
+        return mins.to_f64() * 60.0 + secs
+    }
+    if parts.len() == 3 {
+        let hrs = parse_u64_digits(parts[0])?
+        let mins = parse_u64_digits(parts[1])?
+        let secs = parse_nonneg_sec(parts[2])?
+        if mins >= 60 || secs >= 60.0 { fail ClipError { why: "minutes and seconds must be below 60 in '$s'" } }
+        return hrs.to_f64() * 3600.0 + mins.to_f64() * 60.0 + secs
+    }
+    fail ClipError { why: "invalid time '$s' (use seconds, MM:SS or HH:MM:SS)" }
+}
+
+// ---- Multi-channel PCM/float WAV reading ----
+
+@derive(Copy)
+priv struct ClipWavInfo {
+    pub float: bool = false
+    pub channels: u64 = 0
+    pub rate: u64 = 0
+    pub width: u64 = 0
+    pub data_start: u64 = 0
+    pub data_end: u64 = 0
+}
+
+priv fn clip_le(b: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0u64..n { v = v | (b[at + i].to_u64() << (8 * i)) }
+    v
+}
+
+priv fn read_exact_fd(fd: std.os.Fd, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { ClipError } {
+    let b = std.bytes.Bytes.with_capacity(n)
+    while b.len() < n {
+        let got = std.sys.Fs.read_at(fd, at + b.len(), n - b.len(), mut b) catch {
+            std.sys.IoError { .. } => fail ClipError { why: "cannot read audio file" }
+        }
+        if got == 0 { fail ClipError { why: "audio file is cut off" } }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn parse_wav_header_fd(fd: std.os.Fd) -> ClipWavInfo needs { std.sys.Fs } fails { ClipError } {
+    let size = std.sys.Fs.size(fd) catch { std.sys.IoError { .. } => fail ClipError { why: "cannot read audio file" } }
+    if size < 12 { fail ClipError { why: "not a WAV file" } }
+    let head = read_exact_fd(fd, 0, 12)?
+    if clip_le(head.view_of(), 0, 4) != 1179011410 || clip_le(head.view_of(), 8, 4) != 1163280727 {
+        fail ClipError { why: "not a WAV file" }
+    }
+    let w = ClipWavInfo {}
+    let pos: u64 = 12
+    while pos + 8 <= size {
+        let c = read_exact_fd(fd, pos, 8)?
+        let id = clip_le(c.view_of(), 0, 4)
+        let len = clip_le(c.view_of(), 4, 4)
+        let body = pos + 8
+        if id == 544501094 { // "fmt "
+            if len < 16 || body + len > size { fail ClipError { why: "WAV format is damaged" } }
+            let f = read_exact_fd(fd, body, std.num.min(len, 40))?
+            let kind = clip_le(f.view_of(), 0, 2)
+            if kind == 65534 && f.len() >= 26 { kind = clip_le(f.view_of(), 24, 2) }
+            w.channels = clip_le(f.view_of(), 2, 2)
+            w.rate = clip_le(f.view_of(), 4, 4)
+            let bits = clip_le(f.view_of(), 14, 2)
+            w.float = kind == 3
+            w.width = bits / 8
+            let ok = (kind == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32)) || (kind == 3 && (bits == 32 || bits == 64))
+            if !ok { fail ClipError { why: "unsupported WAV encoding" } }
+            if w.channels == 0 || w.channels > 64 || w.rate < 1000 || w.rate > 768000 || clip_le(f.view_of(), 12, 2) != w.width * w.channels {
+                fail ClipError { why: "WAV format is damaged" }
+            }
+        } else if id == 1635017060 { // "data"
+            if w.channels == 0 { fail ClipError { why: "WAV file has no format" } }
+            w.data_start = body
+            let open = len >= 4294967000u64 || (len == 0 && body < size)
+            if !open && body + len > size { fail ClipError { why: "WAV file is cut off" } }
+            w.data_end = if open { size } else { body + len }
+            w.data_end -= (w.data_end - w.data_start) % (w.width * w.channels)
+            return w
+        }
+        pos = body + len + (len & 1)
+    }
+    fail ClipError { why: "WAV file has no audio" }
+}
+
+priv fn probe_wav(path: str) -> Option<ClipWavInfo> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return .None }
+    let res = try parse_wav_header_fd(fd)
+    let _ = close_file(move fd)
+    match res {
+        .Ok(w) => .Some(w)
+        .Err(_) => .None
+    }
+}
+
+priv fn ClipWavInfo.frames_16k(w: ClipWavInfo) -> u64 {
+    if w.channels == 0 || w.width == 0 || w.rate == 0 { return 0 }
+    let src_frames = (w.data_end - w.data_start) / (w.width * w.channels)
+    if w.rate == CLIP_SAMPLE_RATE { return src_frames }
+    (src_frames * CLIP_SAMPLE_RATE) / w.rate
+}
+
+priv fn decode_sample_f32(b: [u8], at: u64, width: u64, float: bool) -> f32 {
+    let u = clip_le(b, at, width)
+    if float { return if width == 4 { std.f32.from_bits(u.to_u32()) } else { std.f64.from_bits(u).to_f32() } }
+    if width == 1 { return (u.to_f32() - 128.0f32) / 128.0f32 }
+    let half: u64 = 1u64 << (width * 8 - 1)
+    let v = if u >= half { u.to_f64() - 2.0 * half.to_f64() } else { u.to_f64() }
+    (v / half.to_f64()).to_f32()
+}
+
+/// Reads `[start_frame, end_frame)` at 16 kHz from a WAV file, preserving 1 or 2 channels (downmixing >2 to 2).
+priv fn read_wav_slice(path: str, start_frame: u64, end_frame: u64, out_ch: u64) -> Vec<f32> needs { std.sys.Fs } fails { ClipError } {
+    if end_frame <= start_frame { return [] }
+    let want_frames = end_frame - start_frame
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => fail ClipError { why: "cannot open '$path'" } }
+    let info_res = try parse_wav_header_fd(fd)
+    let info = match info_res {
+        .Ok(w) => w
+        .Err(e) => {
+            let _ = close_file(move fd)
+            fail e
+        }
+    }
+    let src_total = (info.data_end - info.data_start) / (info.width * info.channels)
+    let frame_bytes = info.width * info.channels
+    let out = Vec.with_capacity<f32>(want_frames * out_ch)
+
+    if info.rate == CLIP_SAMPLE_RATE {
+        let avail_end = std.num.min(end_frame, src_total)
+        let cur = start_frame
+        let chunk_frames: u64 = 32768
+        while cur < avail_end {
+            let take = std.num.min(chunk_frames, avail_end - cur)
+            let raw_res = try read_exact_fd(fd, info.data_start + cur * frame_bytes, take * frame_bytes)
+            let raw = match raw_res {
+                .Ok(v) => v
+                .Err(e) => {
+                    let _ = close_file(move fd)
+                    fail e
+                }
+            }
+            for i in 0u64..take {
+                let base = i * frame_bytes
+                if out_ch == 1 {
+                    let sum = 0.0f32
+                    for c in 0u64..info.channels { sum += decode_sample_f32(raw.view_of(), base + c * info.width, info.width, info.float) }
+                    out.push(sum / info.channels.to_f32())
+                } else {
+                    let l = decode_sample_f32(raw.view_of(), base, info.width, info.float)
+                    let r = if info.channels >= 2 { decode_sample_f32(raw.view_of(), base + info.width, info.width, info.float) } else { l }
+                    out.push(l)
+                    out.push(r)
+                }
+            }
+            cur += take
+        }
+    } else {
+        // Linear interpolation from the source rate to 16 kHz.
+        let src_start = (start_frame * info.rate) / CLIP_SAMPLE_RATE
+        let src_end = std.num.min(src_total, ((end_frame * info.rate) / CLIP_SAMPLE_RATE) + 2)
+        if src_start < src_end {
+            let n_src = src_end - src_start
+            let raw_res = try read_exact_fd(fd, info.data_start + src_start * frame_bytes, n_src * frame_bytes)
+            let raw = match raw_res {
+                .Ok(v) => v
+                .Err(e) => {
+                    let _ = close_file(move fd)
+                    fail e
+                }
+            }
+            for f in start_frame..end_frame {
+                let num = f * info.rate
+                let idx = num / CLIP_SAMPLE_RATE
+                if idx < src_start || idx >= src_end {
+                    for _ in 0u64..out_ch { out.push(0.0f32) }
+                    continue
+                }
+                let i0 = idx - src_start
+                let i1 = if i0 + 1 < n_src { i0 + 1 } else { i0 }
+                let frac = (num % CLIP_SAMPLE_RATE).to_f32() / CLIP_SAMPLE_RATE.to_f32()
+                if out_ch == 1 {
+                    let s0 = 0.0f32
+                    let s1 = 0.0f32
+                    for c in 0u64..info.channels {
+                        s0 += decode_sample_f32(raw.view_of(), i0 * frame_bytes + c * info.width, info.width, info.float)
+                        s1 += decode_sample_f32(raw.view_of(), i1 * frame_bytes + c * info.width, info.width, info.float)
+                    }
+                    let inv = 1.0f32 / info.channels.to_f32()
+                    out.push(s0 * inv + (s1 - s0) * inv * frac)
+                } else {
+                    let l0 = decode_sample_f32(raw.view_of(), i0 * frame_bytes, info.width, info.float)
+                    let l1 = decode_sample_f32(raw.view_of(), i1 * frame_bytes, info.width, info.float)
+                    let r0 = if info.channels >= 2 { decode_sample_f32(raw.view_of(), i0 * frame_bytes + info.width, info.width, info.float) } else { l0 }
+                    let r1 = if info.channels >= 2 { decode_sample_f32(raw.view_of(), i1 * frame_bytes + info.width, info.width, info.float) } else { l1 }
+                    out.push(l0 + (l1 - l0) * frac)
+                    out.push(r0 + (r1 - r0) * frac)
+                }
+            }
+        }
+    }
+    let _ = close_file(move fd)
+    let need = want_frames * out_ch
+    if out.len() < need {
+        out.reserve(need - out.len())
+        while out.len() < need { out.push(0.0f32) }
+    }
+    out
+}
+
+/// Reads `[start_frame, end_frame)` from an un-put-away recording's mic/sys channels,
+/// matching the stereo 0.7/0.3 mix of `join_channels`.
+priv fn read_raw_recording_slice(home: str, rec_id: str, start_frame: u64, end_frame: u64, out_ch: u64) -> Vec<f32> needs { std.sys.Fs } fails { ClipError } {
+    if end_frame <= start_frame { return [] }
+    let want = end_frame - start_frame
+    let mic_total = channel_samples(home, rec_id, REC_MIC) catch { CannotRead { why } => fail ClipError { why: "cannot read $why" } }
+    let sys_total = channel_samples(home, rec_id, REC_SYS) catch { CannotRead { why } => fail ClipError { why: "cannot read $why" } }
+    let both = mic_total > 0 && sys_total > 0
+    let mic = read_channel(home, rec_id, REC_MIC, start_frame, want) catch { CannotRead { why } => fail ClipError { why: "cannot read $why" } }
+    let sys = read_channel(home, rec_id, REC_SYS, start_frame, want) catch { CannotRead { why } => fail ClipError { why: "cannot read $why" } }
+    let out = Vec.with_capacity<f32>(want * out_ch)
+    for i in 0u64..want {
+        let me = if i < mic.len() { mic[i] } else { 0.0f32 }
+        let other = if i < sys.len() { sys[i] } else { 0.0f32 }
+        if out_ch == 2 {
+            if both {
+                out.push(me * 0.7f32 + other * 0.3f32)
+                out.push(me * 0.3f32 + other * 0.7f32)
+            } else {
+                let s = me + other
+                out.push(s)
+                out.push(s)
+            }
+        } else {
+            if both {
+                out.push((me + other) * 0.5f32)
+            } else {
+                out.push(me + other)
+            }
+        }
+    }
+    out
+}
+
+priv fn clip_wav_header(data_len: u32, channels: u16, rate: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(44)
+    b.push_str("RIFF")
+    b.push_u32_le(if data_len > 4294967295u32 - 36 { 4294967295u32 } else { data_len + 36 })
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(channels)
+    b.push_u32_le(rate)
+    b.push_u32_le(rate * 2 * channels.to_u32())
+    b.push_u16_le(2 * channels)
+    b.push_u16_le(16)
+    b.push_str("data")
+    b.push_u32_le(data_len)
+    b
+}
+
+priv fn clip_push_sample(mut b: std.bytes.Bytes, v: f32) {
+    let s = std.f32.round(std.f32.clamp(v, -1.0f32, 1.0f32) * 32767.0f32).to_i32()
+    b.push_u16_le(if s < 0 { (s + 65536).to_u16() } else { s.to_u16() })
+}
+
+priv fn clip_write_all(fd: std.os.Fd, at: u64, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let done: u64 = 0
+    while done < bytes.len() {
+        let n = std.sys.Fs.write_at(fd, at + done, bytes[done..bytes.len()]) catch { std.sys.IoError { .. } => return false }
+        if n == 0 { return false }
+        done += n
+    }
+    true
+}
+
+/// Writes a 16-bit PCM WAV file exclusively; fails if `path` already exists.
+pub fn write_pcm_wav_new(path: str, channels: u16, rate: u32, samples: [f32]) needs { std.sys.Fs } fails { ClipError } {
+    let byte_len = samples.len() * 2
+    if byte_len > 4294967000u64 { fail ClipError { why: "clip is too long for a WAV file" } }
+    let fd = std.sys.Fs.open(path, .CreateNew) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Exists { fail ClipError { why: "output file '$path' already exists" } }
+            fail ClipError { why: "cannot create output file '$path'" }
+        }
+    }
+    let ok = clip_write_all(fd, 0, clip_wav_header(byte_len.to_u32(), channels, rate).view_of())
+    let at: u64 = 0
+    let chunk: u64 = 32768
+    while ok && at < samples.len() {
+        let take = std.num.min(chunk, samples.len() - at)
+        let b = std.bytes.Bytes.with_capacity(take * 2)
+        for i in 0u64..take { clip_push_sample(mut b, samples[at + i]) }
+        ok = clip_write_all(fd, 44 + at * 2, b.view_of())
+        at += take
+    }
+    let closed = close_file(move fd)
+    if !ok || !closed {
+        let _ = try_remove_file(path)
+        fail ClipError { why: "failed to write output file '$path'" }
+    }
+}
+
+priv struct ClipSegment {
+    pub rec_id: str
+    pub kept_path: str       // "" when still in recordings/<id>/{mic,sys}.wav
+    pub wav_path: str        // decoded WAV path (kept_path if already WAV, or temp file)
+    pub recorded_samples: u64
+    pub actual_frames: u64
+    pub channels: u64
+    pub slot_start: u64
+    pub slot_end: u64
+}
+
+priv fn cleanup_temps(temps: [str]) needs { std.sys.Fs } {
+    for p in temps { let _ = try_remove_file(p) }
+}
+
+priv fn ensure_wav_ready(mut seg: ClipSegment, mut temps: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ClipError } {
+    if seg.kept_path.is_empty() || !seg.wav_path.is_empty() { return }
+    if probe_wav(seg.kept_path) is .Some(w) {
+        seg.wav_path = seg.kept_path.clone()
+        seg.actual_frames = w.frames_16k()
+        seg.channels = if w.channels >= 2 { 2 } else { 1 }
+        return
+    }
+    let tmp = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "recor-clip-${std.perf.now_ns()}-${seg.rec_id}.wav")
+    if !decode_to_wav_16k(seg.kept_path, tmp) {
+        fail ClipError { why: "cannot decode audio file '${seg.kept_path}'" }
+    }
+    temps.push(tmp.clone())
+    let .Some(w) = probe_wav(tmp) else {
+        fail ClipError { why: "decoded audio file '${seg.kept_path}' is unreadable" }
+    }
+    seg.wav_path = tmp
+    seg.actual_frames = w.frames_16k()
+    seg.channels = if w.channels >= 2 { 2 } else { 1 }
+}
+
+priv fn fmt_sec_short(s: f64) -> str {
+    let hundredths = std.f64.round(s * 100.0).to_u64()
+    let whole = hundredths / 100
+    let frac = hundredths % 100
+    if frac == 0 { "${whole}s" } else if frac < 10 { "${whole}.0${frac}s" } else { "${whole}.${frac}s" }
+}
+
+priv fn round_ms(s: f64) -> f64 {
+    std.f64.round(s * 1000.0) / 1000.0
+}
+
+/// Extracts `[spec.from, spec.to)` from `note`'s audio into a new PCM WAV at `spec.out_path`.
+pub fn clip_note_audio(spec: ClipSpec, note: MeetingNote) -> ClipMeta needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ClipError } {
+    if spec.out_path.trim().is_empty() { fail ClipError { why: "--output is required" } }
+    if !std.f64.is_finite(spec.r#from) || !std.f64.is_finite(spec.to) { fail ClipError { why: "invalid clip time range" } }
+    if spec.r#from < 0.0 || spec.to < 0.0 { fail ClipError { why: "clip times cannot be negative" } }
+    if spec.to <= spec.r#from { fail ClipError { why: "clip end must be after start" } }
+
+    let exists = std.sys.Fs.exists(spec.out_path) catch { std.sys.IoError { .. } => false }
+    if exists { fail ClipError { why: "output file '${spec.out_path}' already exists" } }
+
+    // Collect every recording belonging to the note: saved ones first, then un-put-away sealed ones.
+    let segs: Vec<ClipSegment> = []
+    for r in note.recordings {
+        segs.push(ClipSegment {
+            rec_id: r.id.clone(), kept_path: "", wav_path: "",
+            recorded_samples: r.effective_samples(), actual_frames: 0, channels: 1, slot_start: 0, slot_end: 0,
+        })
+    }
+    for r in list_recordings(spec.home) {
+        if r.note_id != note.id || !r.sealed || has_recording(note, r.id) { continue }
+        segs.push(ClipSegment {
+            rec_id: r.id.clone(), kept_path: "", wav_path: "",
+            recorded_samples: 0, actual_frames: 0, channels: 1, slot_start: 0, slot_end: 0,
+        })
+    }
+    if segs.is_empty() { fail ClipError { why: "'${note.title}' has no audio" } }
+
+    // Locate audio files on disk.
+    for i in 0u64..segs.len() {
+        let kept = kept_audio(spec.home, segs[i].rec_id)
+        if !kept.is_empty() {
+            segs[i].kept_path = kept
+            continue
+        }
+        let mic_n = channel_samples(spec.home, segs[i].rec_id, REC_MIC) catch { CannotRead { .. } => 0u64 }
+        let sys_n = channel_samples(spec.home, segs[i].rec_id, REC_SYS) catch { CannotRead { .. } => 0u64 }
+        let max_n = std.num.max(mic_n, sys_n)
+        if max_n == 0 {
+            fail ClipError { why: "audio for recording '${segs[i].rec_id}' is missing" }
+        }
+        segs[i].actual_frames = max_n
+        segs[i].channels = if mic_n > 0 && sys_n > 0 { 2 } else { 1 }
+    }
+
+    // Legacy notes from before recordings were tracked can have a prefix without audio.
+    let prefix_frames: u64 = 0
+    if !note.recordings.is_empty() {
+        let known_samples: u64 = 0
+        for r in note.recordings { known_samples += r.effective_samples() }
+        let known_sec = (known_samples / CLIP_SAMPLE_RATE).to_u32()
+        if note.duration_sec > known_sec {
+            prefix_frames = (note.duration_sec - known_sec).to_u64() * CLIP_SAMPLE_RATE
+        }
+    }
+
+    let temps: Vec<str> = []
+    let cursor = prefix_frames
+    let last_idx = segs.len() - 1
+    for i in 0u64..segs.len() {
+        // Probe the last recording (and any recording with unknown duration) so we never truncate its end.
+        if i == last_idx || segs[i].recorded_samples == 0 {
+            match (try ensure_wav_ready(mut segs[i], mut temps)) {
+                .Ok(_) => {}
+                .Err(e) => { cleanup_temps(temps.view_of()); fail e }
+            }
+        }
+        let slot_len = if i == last_idx {
+            segs[i].actual_frames
+        } else if segs[i].recorded_samples > 0 {
+            segs[i].recorded_samples
+        } else {
+            segs[i].actual_frames
+        }
+        segs[i].slot_start = cursor
+        segs[i].slot_end = cursor + slot_len
+        cursor += slot_len
+    }
+
+    let total_end_frames = cursor
+    let total_end_sec = total_end_frames.to_f64() / CLIP_SAMPLE_RATE.to_f64()
+    if total_end_frames <= prefix_frames {
+        cleanup_temps(temps.view_of())
+        fail ClipError { why: "'${note.title}' has no audio" }
+    }
+
+    let req_start = std.f64.round(spec.r#from * CLIP_SAMPLE_RATE.to_f64()).to_u64()
+    let req_end = std.f64.round(spec.to * CLIP_SAMPLE_RATE.to_f64()).to_u64()
+    if req_end <= req_start {
+        cleanup_temps(temps.view_of())
+        fail ClipError { why: "clip duration is too short" }
+    }
+    if req_start < prefix_frames {
+        cleanup_temps(temps.view_of())
+        fail ClipError { why: "no audio before ${fmt_sec_short(prefix_frames.to_f64() / CLIP_SAMPLE_RATE.to_f64())} in this note" }
+    }
+    if spec.to > total_end_sec + 0.0005 || req_start >= total_end_frames {
+        cleanup_temps(temps.view_of())
+        fail ClipError { why: "clip range ${fmt_sec_short(spec.r#from)}..${fmt_sec_short(spec.to)} is outside the note's audio (0..${fmt_sec_short(total_end_sec)})" }
+    }
+    if req_end > total_end_frames { req_end = total_end_frames }
+
+    // Ensure every overlapping recording is ready and determine output channel count.
+    let out_ch: u64 = 1
+    for i in 0u64..segs.len() {
+        if segs[i].slot_end <= req_start || segs[i].slot_start >= req_end { continue }
+        match (try ensure_wav_ready(mut segs[i], mut temps)) {
+            .Ok(_) => {}
+            .Err(e) => { cleanup_temps(temps.view_of()); fail e }
+        }
+        if segs[i].channels >= 2 { out_ch = 2 }
+    }
+
+    let pcm = Vec.with_capacity<f32>((req_end - req_start) * out_ch)
+    for i in 0u64..segs.len() {
+        if segs[i].slot_end <= req_start || segs[i].slot_start >= req_end { continue }
+        let ov_start = std.num.max(req_start, segs[i].slot_start)
+        let ov_end = std.num.min(req_end, segs[i].slot_end)
+        let local_start = ov_start - segs[i].slot_start
+        let local_end = ov_end - segs[i].slot_start
+        let part_res = if !segs[i].kept_path.is_empty() {
+            try read_wav_slice(segs[i].wav_path, local_start, local_end, out_ch)
+        } else {
+            try read_raw_recording_slice(spec.home, segs[i].rec_id, local_start, local_end, out_ch)
+        }
+        match part_res {
+            .Ok(part) => { for v in part { pcm.push(v) } }
+            .Err(e) => { cleanup_temps(temps.view_of()); fail e }
+        }
+    }
+    cleanup_temps(temps.view_of())
+
+    write_pcm_wav_new(spec.out_path, out_ch.to_u16(), CLIP_SAMPLE_RATE.to_u32(), pcm.view_of())?
+    let actual_from = round_ms(req_start.to_f64() / CLIP_SAMPLE_RATE.to_f64())
+    let actual_to = round_ms(req_end.to_f64() / CLIP_SAMPLE_RATE.to_f64())
+    ClipMeta {
+        ok: true,
+        path: spec.out_path.clone(),
+        note_id: note.id.clone(),
+        r#from: actual_from,
+        to: actual_to,
+        duration: round_ms(actual_to - actual_from),
+        channels: out_ch.to_u32(),
+        sample_rate: CLIP_SAMPLE_RATE.to_u32(),
+    }
+}
+
+/// Shared CLI handler for `recor notes clip`.
+pub fn cli_notes_clip(home: str, req: CliReq) -> (u8, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if req.arg1.trim().is_empty() { return err_out("missing note id", req.json_out) }
+    if req.r#from.trim().is_empty() { return err_out("--from is required", req.json_out) }
+    if !req.to.is_empty() && !req.duration.is_empty() { return err_out("use either --to or --duration, not both", req.json_out) }
+    if req.to.is_empty() && req.duration.is_empty() { return err_out("specify --duration or --to", req.json_out) }
+    if req.output.trim().is_empty() { return err_out("--output is required", req.json_out) }
+
+    let .Some(note) = load_note(req.arg1) else {
+        return err_out("note '${req.arg1}' not found", req.json_out)
+    }
+    let start_s = parse_time_sec(req.r#from) catch { ClipError { why } => return err_out(why, req.json_out) }
+    let end_s = if !req.to.is_empty() {
+        let t = parse_time_sec(req.to) catch { ClipError { why } => return err_out(why, req.json_out) }
+        if t <= start_s { return err_out("--to must be after --from", req.json_out) }
+        t
+    } else {
+        let d = parse_time_sec(req.duration) catch { ClipError { why } => return err_out(why, req.json_out) }
+        if d <= 0.0 { return err_out("--duration must be positive", req.json_out) }
+        start_s + d
+    }
+    let meta = clip_note_audio(ClipSpec { home: home.clone(), out_path: req.output.clone(), r#from: start_s, to: end_s }, note) catch {
+        ClipError { why } => return err_out(why, req.json_out)
+    }
+    if req.json_out { return (0, pretty_json(meta)) }
+    (0, "${meta.path}\n")
+}

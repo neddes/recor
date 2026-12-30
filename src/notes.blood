@@ -23,6 +23,11 @@ pub struct ChatTurn {
 pub struct NoteRecording {
     pub id: str = ""
     pub seconds: u32 = 0
+    pub samples: u64 = 0
+}
+
+pub fn NoteRecording.effective_samples(r: NoteRecording) -> u64 {
+    if r.samples > 0 { r.samples } else { r.seconds.to_u64() * 16000 }
 }
 
 @derive(std.Json)
@@ -243,7 +248,11 @@ priv fn used_elsewhere(home: str, note_id: str, rec_id: str) -> bool needs { std
 }
 
 pub fn remove_note_file(home: str, id: str) -> bool needs { std.sys.Fs } {
-    std.sys.Fs.remove(note_path(home, id)) catch { std.sys.IoError { .. } => return false }
+    try_remove_file(note_path(home, id))
+}
+
+pub fn try_remove_file(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return false }
     true
 }
 
@@ -257,15 +266,20 @@ pub fn has_recording(note: MeetingNote, id: str) -> bool {
 /// changes nothing.
 pub fn add_recording(mut note: MeetingNote, rec: NoteRecording, lines: [TranscriptLine]) {
     if has_recording(note, rec.id) { return }
-    let known: u32 = 0
-    let before: u32 = 0
+    let known_samples: u64 = 0
+    let before_samples: u64 = 0
     let at: u64 = 0
     for r in note.recordings {
-        known += r.seconds
-        if r.id < rec.id { before += r.seconds; at += 1 }
+        let s = r.effective_samples()
+        known_samples += s
+        if r.id < rec.id { before_samples += s; at += 1 }
     }
+    let known_sec = (known_samples / 16000).to_u32()
     // notes from before recordings were kept track of start with what they already had
-    let offset = (before + (if note.duration_sec > known { note.duration_sec - known } else { 0u32 })).to_f32()
+    let prefix_samples = if note.duration_sec > known_sec { (note.duration_sec - known_sec).to_u64() * 16000 } else { 0u64 }
+    let offset = ((before_samples + prefix_samples).to_f64() / 16000.0).to_f32()
+    let rec_samples = rec.effective_samples()
+    let shift = (rec_samples.to_f64() / 16000.0).to_f32()
     let last = at == note.recordings.len()
     let out: Vec<TranscriptLine> = []
     let later: Vec<TranscriptLine> = []
@@ -274,8 +288,8 @@ pub fn add_recording(mut note: MeetingNote, rec: NoteRecording, lines: [Transcri
             out.push(l.clone())
         } else {
             let moved = l.clone()
-            moved.start_sec += rec.seconds.to_f32()
-            moved.end_sec += rec.seconds.to_f32()
+            moved.start_sec += shift
+            moved.end_sec += shift
             later.push(moved)
         }
     }
@@ -287,7 +301,8 @@ pub fn add_recording(mut note: MeetingNote, rec: NoteRecording, lines: [Transcri
     }
     for l in later { out.push(l.clone()) }
     note.transcript = move out
-    note.duration_sec += rec.seconds
+    let total_samples = prefix_samples + known_samples + rec_samples
+    note.duration_sec = if total_samples == 0 { 0u32 } else { std.num.max(1u64, total_samples / 16000).to_u32() }
     note.recordings.push(rec.clone())
     note.recordings.sort_by { a, b => std.Ord.cmp(a.id, b.id) }
 }
