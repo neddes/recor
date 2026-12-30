@@ -1,0 +1,10 @@
+Package {
+    name: "tinyasr"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["cblas_sgemm"]
+        macos: Link {
+            frameworks: ["Accelerate"]
+        }
+    }
+}

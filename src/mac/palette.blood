@@ -1,0 +1,242 @@
+namespace recor
+
+// Quick Actions (⌘K): identical obsidian command palette to Lancet, powered by `pkg/macui`.
+
+@derive(Copy)
+priv enum PaletteAct {
+    ToggleRecord, NewNote, Enhance, AskRecor,
+    TabNotes, TabEnhanced, TabTranscript,
+    Lang, CopyMd, ShowAudio, OpenPrefs,
+}
+
+priv struct PaletteItem {
+    pub title: str
+    pub section: str
+    pub sym: std.ffi.CStr
+    pub keys: str
+    pub act: PaletteAct
+    pub arg: str = ""
+}
+
+priv fn palette_items() -> Vec<PaletteItem> needs { std.sys.Env, std.sys.Fs, macui.AppKit } {
+    let items: Vec<PaletteItem> = [
+        PaletteItem { title: "Start / Stop Recording", section: "Meeting", sym: c"record.circle", keys: "⌘ R", act: .ToggleRecord },
+        PaletteItem { title: "New Meeting Note", section: "Meeting", sym: c"square.and.pencil", keys: "⌘ N", act: .NewNote },
+        PaletteItem { title: "Enhance Notes", section: "Meeting", sym: c"wand.and.stars", keys: "⇧ ⌘ G", act: .Enhance },
+        PaletteItem { title: "Ask Recor", section: "Meeting", sym: c"sparkles", keys: "⌘ J", act: .AskRecor },
+        PaletteItem { title: "Copy as Markdown", section: "Meeting", sym: c"doc.on.doc", keys: "⇧ ⌘ C", act: .CopyMd },
+        PaletteItem { title: "Show Audio in Finder", section: "Meeting", sym: c"waveform", keys: "", act: .ShowAudio },
+        PaletteItem { title: "View: My Notes", section: "Views & Language", sym: c"note.text", keys: "⌘ 1", act: .TabNotes },
+        PaletteItem { title: "View: Enhanced Summary", section: "Views & Language", sym: c"text.badge.star", keys: "⌘ 2", act: .TabEnhanced },
+        PaletteItem { title: "View: Transcript", section: "Views & Language", sym: c"waveform", keys: "⌘ 3", act: .TabTranscript },
+    ]
+    for l in offered_languages(20) {
+        items.push(PaletteItem { title: "Language: ${language_name(l)}", section: "Views & Language", sym: c"globe", keys: "", act: .Lang, arg: l.clone() })
+    }
+    items.push(PaletteItem { title: "Preferences & Models", section: "Views & Language", sym: c"gearshape", keys: "⌘ ,", act: .OpenPrefs })
+    items
+}
+
+priv const PAL_W: f64 = 480.0
+priv const PAL_H: f64 = 486.0
+
+priv fn matching_items(p: u64) -> Vec<u64> needs { std.sys.Env, std.sys.Fs, macui.AppKit } {
+    let q = std.text.lower(macui.text_of(macui.msg(macui.prop(p, c"rcPalSearch"), c"stringValue")).trim())
+    let all = palette_items()
+    let out: Vec<u64> = []
+    for i in 0u64..all.len() {
+        if std.text.lower(all[i].title).contains(q) || std.text.lower(all[i].section).contains(q) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+priv fn palette_new() -> u64 needs { macui.AppKit, RecorSys } {
+    let win = macui.window_new(c"MuiKeyPanel", macui.rect(0.0, 0.0, PAL_W, PAL_H), 32768)
+    macui.float_window(win, 5)
+    macui.call1(win, c"setAppearance:", macui.dark())
+    let p = macui.AppKit.autorelease(macui.msg1(macui.alloc(c"RecorPalette"), c"initWithWindow:", win))
+    macui.call1(win, c"setDelegate:", p)
+
+    let card = macui.card_new(macui.rect(0.0, 0.0, PAL_W, PAL_H), macui.rgb(0.125, 0.125, 0.145, 1.0), macui.white(1.0, 0.14), 14.0, 1.0)
+    macui.round_layer(card, 14.0)
+    macui.call1(macui.layer(card), c"setMasksToBounds:", 1)
+    macui.call1(win, c"setContentView:", card)
+
+    macui.symbol_view(card, macui.rect(16.0, PAL_H - 34.0, 18.0, 18.0), c"magnifyingglass", 14.0, macui.MEDIUM, macui.white(0.58, 1.0))
+    let f = macui.view_new(c"NSTextField", macui.rect(42.0, PAL_H - 36.0, PAL_W - 118.0, 22.0))
+    macui.call1(f, c"setBordered:", 0)
+    macui.call1(f, c"setDrawsBackground:", 0)
+    macui.call1(f, c"setFocusRingType:", 1)
+    macui.call1(f, c"setFont:", macui.font(15.0, macui.REGULAR))
+    macui.call1(f, c"setTextColor:", macui.white(0.95, 1.0))
+    macui.call1(f, c"setPlaceholderString:", macui.lit(c"Search actions…"))
+    macui.call1(f, c"setDelegate:", p)
+    macui.add(card, f)
+    macui.set_prop(p, c"rcPalSearch", f)
+    let _ = macui.keycap(card, c"⌘", PAL_W - 62.0, PAL_H - 36.0)
+    let _ = macui.keycap(card, c"K", PAL_W - 36.0, PAL_H - 36.0)
+    let _ = macui.block_view(card, macui.rect(0.0, PAL_H - 50.0, PAL_W, 1.0), macui.white(1.0, 0.10))
+
+    let list = macui.view_new(c"NSView", macui.rect(0.0, 38.0, PAL_W, PAL_H - 88.0))
+    macui.add(card, list)
+    macui.set_prop(p, c"rcPalList", list)
+
+    let _ = macui.block_view(card, macui.rect(0.0, 38.0, PAL_W, 1.0), macui.white(1.0, 0.10))
+    let logo = macui.view_new(c"NSImageView", macui.rect(16.0, 10.0, 18.0, 18.0))
+    macui.call1(logo, c"setImage:", recor_badge(18.0))
+    macui.add(card, logo)
+    let _ = macui.label(card, macui.lit(c"Recor"), macui.rect(40.0, 11.0, 90.0, 16.0), macui.font(12.0, macui.MEDIUM), macui.white(0.78, 1.0))
+    let small = macui.font(11.5, macui.REGULAR)
+    let _ = macui.label(card, macui.lit(c"Navigate"), macui.rect(PAL_W - 238.0, 11.0, 56.0, 16.0), small, macui.white(0.55, 1.0))
+    let _ = macui.keycap(card, c"↑", PAL_W - 180.0, 9.0)
+    let _ = macui.keycap(card, c"↓", PAL_W - 154.0, 9.0)
+    let _ = macui.label(card, macui.lit(c"Run action"), macui.rect(PAL_W - 110.0, 11.0, 68.0, 16.0), small, macui.white(0.78, 1.0))
+    let _ = macui.keycap(card, c"↵", PAL_W - 38.0, 9.0)
+    p
+}
+
+priv fn rebuild_palette(p: u64) needs { std.sys.Env, std.sys.Fs, macui.AppKit } {
+    let list = macui.prop(p, c"rcPalList")
+    macui.clear_views(list)
+    let b = macui.bounds(list)
+    let all = palette_items()
+    let shown = matching_items(p)
+    let y = b.h - 8.0
+    let under = ""
+    let sel_row = macui.prop(p, c"rcPalRow")
+    for n in 0u64..shown.len() {
+        let i = shown[n]
+        let item = all[i]
+        if item.section != under {
+            if !under.is_empty() {
+                y -= 6.0
+                let _ = macui.block_view(list, macui.rect(12.0, y, b.w - 24.0, 1.0), macui.white(1.0, 0.08))
+                y -= 6.0
+            }
+            y -= 18.0
+            under = item.section.clone()
+            let _ = macui.label(list, macui.ns(under), macui.rect(18.0, y, 220.0, 15.0), macui.font(11.0, macui.SEMIBOLD), macui.white(0.55, 1.0))
+            y -= 4.0
+        }
+        y -= 28.0
+        if y < 4.0 { break }
+        let on = n == sel_row
+        let r = macui.rect(10.0, y, b.w - 20.0, 26.0)
+        let btn = macui.hit_area(list, r, p, c"rowClicked:")
+        macui.call1(btn, c"setTag:", n)
+        macui.round_layer(btn, 7.0)
+        macui.backdrop(btn, if on { macui.white(1.0, 0.09) } else { macui.clear() })
+        macui.symbol_view(btn, macui.rect(10.0, 5.0, 16.0, 16.0), item.sym, 13.0, macui.MEDIUM, if on { macui.ink(macui.ACCENT) } else { macui.white(0.68, 1.0) })
+        let face = macui.font(13.0, if on { macui.MEDIUM } else { macui.REGULAR })
+        let _ = macui.label(btn, macui.ns(item.title), macui.rect(34.0, 4.0, 270.0, 18.0), face, if on { macui.plain_white() } else { macui.white(0.86, 1.0) })
+        if item.keys.is_empty() { continue }
+        let keys = item.keys.split(" ")
+        let x = r.w - 8.0
+        for k in 0u64..keys.len() {
+            let cap = macui.keycap_of(btn, macui.ns(keys[keys.len() - 1 - k]), 0.0, 2.5)
+            x -= macui.bounds(cap).w
+            macui.call_pt(cap, c"setFrameOrigin:", macui.pt(x, 2.5))
+            x -= 4.0
+        }
+    }
+}
+
+priv fn run_palette_row(p: u64, n: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, macui.AppKit, RecorSys } {
+    let shown = matching_items(p)
+    if n >= shown.len() { return }
+    macui.hide(macui.msg(p, c"window"))
+    let item = palette_items()[shown[n]].clone()
+    match item.act {
+        .ToggleRecord => toggle_record_action(true)
+        .NewNote => {
+            let _ = create_new_note("")
+            show_workspace()
+        }
+        .Enhance => {
+            show_workspace()
+            enhance_active_note()
+        }
+        .AskRecor => toggle_ask_panel()
+        .TabNotes => { show_workspace(); show_tab(0) }
+        .TabEnhanced => { show_workspace(); show_tab(1) }
+        .TabTranscript => { show_workspace(); show_tab(2) }
+        .Lang => set_language(item.arg)
+        .CopyMd => {
+            copy_active_note()
+        }
+        .ShowAudio => show_audio_files()
+        .OpenPrefs => show_prefs(0)
+    }
+}
+
+@c_fn("rc_palette_action")
+pub fn rc_palette_action(this: u64, cmd: u64, sender: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys, tinyasr.Blas } {
+            if cmd == macui.sel(c"rowClicked:") {
+                run_palette_row(this, macui.msg(sender, c"tag"))
+            } else if cmd == macui.sel(c"controlTextDidChange:") {
+                macui.set_word(this, c"rcPalRow", 0)
+                rebuild_palette(this)
+            } else {
+                macui.hide(macui.msg(this, c"window"))
+            }
+        }
+    }
+}
+
+@c_fn("rc_palette_cmd")
+pub fn rc_palette_cmd(this: u64, cmd: u64, control: u64, text: u64, command: u64) -> bool {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys, tinyasr.Blas } {
+            let n = matching_items(this).len()
+            let at = macui.prop(this, c"rcPalRow")
+            if command == macui.sel(c"cancelOperation:") {
+                macui.hide(macui.msg(this, c"window"))
+            } else if command == macui.sel(c"insertNewline:") {
+                run_palette_row(this, at)
+            } else if command == macui.sel(c"moveDown:") || command == macui.sel(c"moveUp:") {
+                if n > 0 {
+                    macui.set_word(this, c"rcPalRow", (at + (if command == macui.sel(c"moveDown:") { 1 } else { n - 1 })) % n)
+                    rebuild_palette(this)
+                }
+            } else {
+                return false
+            }
+            true
+        }
+    }
+}
+
+pub fn open_palette() needs { std.sys.Env, std.sys.Fs, macui.AppKit, RecorSys } {
+    if macui.global(c"rcPalette") == 0 { macui.set_global(c"rcPalette", palette_new()) }
+    let p = macui.global(c"rcPalette")
+    macui.set_text(macui.prop(p, c"rcPalSearch"), "")
+    macui.set_word(p, c"rcPalRow", 0)
+    rebuild_palette(p)
+    let win = macui.msg(p, c"window")
+    let mw = main_window()
+    let over = if mw != 0 && macui.flag(mw, c"isVisible") { macui.rect_of(mw, c"frame") } else { macui.work_area() }
+    let at = macui.pt(std.f64.round(over.mid_x() - PAL_W * 0.5), std.f64.round(over.mid_y() - PAL_H * 0.5 + 10.0))
+    macui.call_pt(win, c"setFrameOrigin:", at)
+    macui.bring_forward(win)
+    macui.call1(win, c"makeFirstResponder:", macui.prop(p, c"rcPalSearch"))
+}
+
+pub fn palette_window() -> u64 needs { macui.AppKit } {
+    let win = macui.msg(macui.global(c"rcPalette"), c"window")
+    if win != 0 && macui.flag(win, c"isVisible") { win } else { 0 }
+}
+
+pub fn install_palette_classes() needs { macui.AppKit, RecorSys } {
+    let p = macui.class_begin(c"RecorPalette", c"NSWindowController")
+    if p == 0 { return }
+    let a = RecorSys.palette_action_cb().raw()
+    macui.method(p, c"rowClicked:", macui.VOID_OBJ, a)
+    macui.method(p, c"controlTextDidChange:", macui.VOID_OBJ, a)
+    macui.method(p, c"windowDidResignKey:", macui.VOID_OBJ, a)
+    macui.method(p, c"control:textView:doCommandBySelector:", macui.COMMAND, RecorSys.palette_cmd_cb().raw())
+    macui.AppKit.register_class(p)
+}

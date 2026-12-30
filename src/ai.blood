@@ -1,0 +1,190 @@
+namespace recor
+
+// AI Note Enhancement & "Ask Recor" (⌘J) engine.
+// With a key or endpoint in Settings it asks OpenAI, Ollama or any OpenAI-compatible service. Without one
+// nothing leaves the Mac: there are no enhanced notes, and Ask quotes matching lines.
+
+@derive(std.Json)
+priv struct OaiMsg {
+    pub role: str = ""
+    pub content: str = ""
+}
+
+@derive(std.Json)
+priv struct OaiReq {
+    pub model: str = ""
+    pub messages: Vec<OaiMsg> = []
+    pub temperature: f64 = 0.2
+}
+
+@derive(std.Json)
+priv struct OaiChoiceMsg {
+    pub content: str = ""
+}
+
+@derive(std.Json)
+priv struct OaiChoice {
+    pub message: OaiChoiceMsg = OaiChoiceMsg {}
+}
+
+@derive(std.Json)
+priv struct OaiResp {
+    pub choices: Vec<OaiChoice> = []
+}
+
+/// Where AI requests go: (endpoint, key, model), or empty when no model is connected. "auto" sends
+/// nothing anywhere until the user has given Recor an OpenAI key; a key that happens to be in the environment
+/// for other tools only counts when the provider is set to OpenAI.
+pub fn api_endpoint(s: Settings, recor_key: str, openai_key: str) -> (str, str, str) {
+    if s.ai_provider == "ollama" { return ("http://127.0.0.1:11434/v1/chat/completions", "", s.ollama_model.clone()) }
+    if s.ai_provider == "custom" { return (chat_address(s.ai_endpoint), s.custom_api_key.clone(), s.custom_model.clone()) }
+    if s.ai_provider != "auto" && s.ai_provider != "openai" { return ("", "", "") }
+    let key = if !s.ai_api_key.is_empty() { s.ai_api_key.clone() } else { recor_key.clone() }
+    if key.is_empty() && s.ai_provider == "openai" { key = openai_key.clone() }
+    if key.is_empty() { return ("", "", "") }
+    ("https://api.openai.com/v1/chat/completions", key, s.ai_model.clone())
+}
+
+/// Services show their base address, which ends in /v1; the request goes to the chat path below it.
+priv fn chat_address(typed: str) -> str {
+    let a = typed.trim()
+    if a.ends_with("/v1") { return "$a/chat/completions" }
+    if a.ends_with("/v1/") { return "${a}chat/completions" }
+    a
+}
+
+pub struct AiFailed { pub why: str }
+
+pub fn resolve_api_endpoint(s: Settings) -> (str, str, str) needs { std.sys.Env } {
+    api_endpoint(s, std.sys.Env.var("RECOR_API_KEY") ?? "", std.sys.Env.var("OPENAI_API_KEY") ?? "")
+}
+
+priv struct LlmCall {
+    pub endpoint: str
+    pub key: str
+    pub model: str
+    pub system: str
+    pub user_msg: str
+}
+
+/// A value for a curl config line.
+priv fn curl_quoted(v: str) -> str {
+    "\"${v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")}\""
+}
+
+/// Asks an OpenAI-compatible endpoint. The key and the text go to curl through its standard input, not its
+/// arguments, which every program on the Mac can read.
+priv fn call_openai_compat(call: LlmCall) -> str needs { std.sys.Process } fails { AiFailed } {
+    let payload = std.json.encode(OaiReq {
+        model: if call.model.is_empty() { "gpt-4o-mini" } else { call.model.clone() },
+        messages: [
+            OaiMsg { role: "system", content: call.system.clone() },
+            OaiMsg { role: "user", content: call.user_msg.clone() },
+        ],
+        temperature: 0.2,
+    })
+    let conf = "url = ${curl_quoted(call.endpoint)}\nheader = \"Content-Type: application/json\"\n"
+    if !call.key.is_empty() { conf.push("header = ${curl_quoted("Authorization: Bearer ${call.key}")}\n") }
+    conf.push("data-binary = ${curl_quoted(payload)}\n")
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args = ["-sS", "--fail-with-body", "--max-time", "90", "-K", "-"]
+    let child = std.sys.spawn_stdin(cmd) catch { std.sys.IoError { .. } => fail AiFailed { why: "curl didn't start" } }
+    let sent = try std.sys.PipeChild.write_all(mut child, std.bytes.of_str(conf).view_of())
+    let out = std.sys.PipeChild.close(move child) catch { std.sys.IoError { .. } => fail AiFailed { why: "no answer" } }
+    if sent.is_err() { fail AiFailed { why: "no answer" } }
+    if !(out.status is .Code(0)) {
+        let first = out.stderr.trim().lines()
+        fail AiFailed { why: if first.is_empty() { "curl failed" } else { first[0].clone() } }
+    }
+    let parsed = std.json.decode<OaiResp>(out.stdout) catch { std.json.Bad { .. } => fail AiFailed { why: "unreadable answer" } }
+    if parsed.choices.is_empty() || parsed.choices[0].message.content.trim().is_empty() { fail AiFailed { why: "empty answer" } }
+    parsed.choices[0].message.content.trim()
+}
+
+pub const NO_MODEL: str = "No AI model connected. Choose one in Settings → AI & Notes."
+
+/// The enhanced version of a note, by the AI model in Settings. There is none without a model.
+pub fn enhance_note(note: MeetingNote, s: Settings) -> str needs { std.sys.Env, std.sys.Process } fails { AiFailed } {
+    let (ep, key, model) = resolve_api_endpoint(s)
+    if ep.is_empty() { fail AiFailed { why: NO_MODEL.clone() } }
+    let tpl = find_template(note.template)
+    let sys = "You are Recor, a crisp executive meeting notepad assistant inspired by Granola. ${tpl.prompt} Keep prose tight, factual, and grounded only in the user's shorthand notes and transcript."
+    let body = "Meeting: ${note.title}\n\nUser's shorthand notes:\n${note.user_notes}\n\nTranscript:\n${note_transcript_text(note)}"
+    call_openai_compat(LlmCall { endpoint: ep, key, model, system: sys, user_msg: body }) catch {
+        AiFailed { why } => fail AiFailed { why: "The AI service failed: $why" }
+    }
+}
+
+priv fn score_overlap(text: str, terms: [str]) -> u64 {
+    let low = std.text.lower(text)
+    let score: u64 = 0
+    for term in terms {
+        if term.len() >= 3 && low.contains(term) { score += 1 }
+    }
+    score
+}
+
+/// Transcript lines that share words with the question, best first, as "[meeting · time] speaker: text".
+/// Lines from the current meeting count a little more.
+pub fn find_quotes(question: str, current: MeetingNote, all_notes: [MeetingNote], max: u64) -> Vec<str> {
+    let terms: Vec<str> = []
+    for t in std.text.lower(question).replace("?", "").replace(",", "").replace(".", "").split(" ") {
+        if t.len() >= 3 && !terms.contains(t) && !is_common(t) { terms.push(t.clone()) }
+    }
+    let hits: Vec<(u64, str)> = []
+    let scan: Vec<MeetingNote> = [current.clone()]
+    for n in all_notes { if n.id != current.id { scan.push(n.clone()) } }
+    for i in 0u64..scan.len() {
+        for line in scan[i].transcript {
+            let sc = score_overlap(line.text, terms.view_of())
+            if sc == 0 { continue }
+            let quote = "[${scan[i].title} · ${format_timestamp_f32(line.start_sec)}] ${line.said_by()}\"${line.text}\""
+            hits.push((if i == 0 { sc * 2 + 1 } else { sc * 2 }, quote))
+        }
+    }
+    // stable: equal scores keep their order, current meeting first
+    hits.sort_by { a, b => std.Ord.cmp(b.0, a.0) }
+    let out: Vec<str> = []
+    for h in hits { if out.len() < max { out.push(h.1.clone()) } }
+    out
+}
+
+priv fn is_common(w: str) -> bool {
+    for c in COMMON_WORDS { if c == w { return true } }
+    false
+}
+
+priv const COMMON_WORDS: [str; 30] = [
+    "the", "and", "was", "were", "what", "who", "when", "where", "how", "did", "does", "are", "for", "with", "about",
+    "that", "this", "het", "een", "wat", "wie", "wanneer", "waar", "hoe", "van", "voor", "met", "over", "zijn", "dat",
+]
+
+/// Answers a question about the current meeting and the archive. With `all_notes` empty, only about the
+/// meeting: nothing of the others is looked at or sent.
+pub fn ask_recor(question: str, current: MeetingNote, all_notes: [MeetingNote], s: Settings) -> str needs { std.sys.Env, std.sys.Process } {
+    let q = question.trim()
+    if q.is_empty() { return "Ask a question about this meeting or your archive." }
+    let failed = ""
+
+    let (ep, key, model) = resolve_api_endpoint(s)
+    if !ep.is_empty() {
+        let others: Vec<MeetingNote> = []
+        for n in all_notes { if n.id != current.id { others.push(n.clone()) } }
+        let ctx = "Current meeting: ${current.title} (${current.created_at})\nNotes:\n${current.user_notes}\nEnhanced:\n${current.enhanced_notes}\nTranscript:\n${note_transcript_text(current)}\n"
+        if !others.is_empty() { ctx.push("\nLines from other meetings that may matter:\n") }
+        for l in find_quotes(q, MeetingNote {}, others.view_of(), 25) { ctx.push("$l\n") }
+        let sys = "You are Recor. Answer the user's question concisely from the meeting notes and transcripts given. Name the meeting and cite timestamps like [00:32] when quoting. Say so when they don't hold the answer."
+        let res = try call_openai_compat(LlmCall { endpoint: ep, key, model, system: sys, user_msg: "$ctx\nQuestion: $q" })
+        match res {
+            .Ok(text) => return text
+            .Err(e) => { failed = "\n(The AI service failed: ${e.why}.)" }
+        }
+    }
+
+    let quotes = find_quotes(q, current, all_notes, 4)
+    if quotes.is_empty() { return "Nothing in your meetings matches \"$q\".$failed" }
+    let out = "Said in your meetings:\n"
+    for l in quotes { out.push("• $l\n") }
+    out.push(failed)
+    out
+}

@@ -1,0 +1,1035 @@
+namespace recor
+
+// Recor's main workspace window: Granola-inspired meeting notepad UX built on
+// Lancet's exact obsidian design language (`pkg/macui`).
+
+priv const WIN_W: f64 = 1120.0
+priv const WIN_H: f64 = 740.0
+priv const SIDE_W: f64 = 248.0
+priv const TOP_H: f64 = 48.0
+priv const FOOT_H: f64 = 38.0
+priv const ASK_HINT: str = "Press Return to ask about this meeting and your other notes."
+
+// Active UI state stored in a shared box.
+pub struct UiState {
+    pub active_note_id: str = ""
+    pub active_tab: u64 = 0     // 0 = Notes, 1 = Enhanced, 2 = Transcript
+    pub active_folder: str = "All Notes"
+    pub search_query: str = ""
+    pub ask_open: bool = false
+    pub ask_id: u64 = 0            // the question whose answer is awaited or shown
+    pub ask_answer: str = ""
+    pub enhancing: str = ""        // id of the note being enhanced
+    // What the editor shows, and whether the user changed it since it was last saved.
+    pub shown_note: str = ""
+    pub shown_tab: u64 = 0
+    pub dirty_title: bool = false
+    pub dirty_body: bool = false
+    pub unsaved: bool = false      // the last attempt to save it failed
+    pub note_ids: Vec<str> = []
+}
+
+priv fn ui_box() -> u64 needs { macui.AppKit } {
+    let have = macui.global(c"rcUiBox")
+    if have != 0 { return have }
+    let made = std.hot.box_new_shared(UiState {})
+    macui.set_global_word(c"rcUiBox", made)
+    made
+}
+
+pub fn ui_state() -> UiState needs { macui.AppKit } {
+    let b = ui_box()
+    loop {
+        let got = std.hot.try_with_box<UiState, UiState>(b) { s => s.clone() }
+        if got is .Some(st) { return st }
+    }
+}
+
+pub fn edit_ui(f: (mut UiState) -> () from { f }) needs { macui.AppKit } {
+    let b = ui_box()
+    loop {
+        let done = std.hot.try_with_box_mut<UiState, bool>(b) { s =>
+            f(mut s)
+            true
+        }
+        if done is .Some(_) { return }
+    }
+}
+
+// ---- Recor Badge Icon (Red Rounded Square with Waveform) ----
+
+pub fn recor_badge(size: f64) -> u64 needs { macui.AppKit, RecorSys } {
+    macui.image_drawn(macui.pt(size, size), RecorSys.badge_icon_cb().raw(), 0)
+}
+
+@c_fn("rc_badge_icon")
+pub fn rc_badge_icon(b: u64, x: f64, y: f64, w: f64, h: f64) -> bool {
+    provide { macui.AppKit } {
+        let r = macui.rect(x, y, w, h)
+        let size = r.w
+        let sq = macui.round_rect(r.inset(0.5, 0.5), size * 0.27)
+        let g = macui.gradient([macui.rgb(1.0, 0.44, 0.36, 1.0), macui.rgb(0.84, 0.14, 0.18, 1.0)])
+        let _ = macui.AppKit.m1d1(g, macui.sel(c"drawInBezierPath:angle:"), sq, -90.0)
+        // 5 clean vertical waveform bars inside the badge.
+        let bars: [f64; 5] = [0.24, 0.50, 0.64, 0.42, 0.26]
+        let bw = std.f64.max(1.6, size * 0.095)
+        let gap = size * 0.065
+        let total = 5.0 * bw + 4.0 * gap
+        let sx = (size - total) * 0.5
+        for i in 0u64..5 {
+            let bh = size * bars[i]
+            let bx = sx + i.to_f64() * (bw + gap)
+            let by = (size - bh) * 0.5
+            macui.fill_round(macui.rect(bx, by, bw, bh), bw * 0.5, macui.plain_white())
+        }
+        true
+    }
+}
+
+// ---- Live Waveform View ----
+
+@c_fn("rc_wave_draw")
+pub fn rc_wave_draw(this: u64, cmd: u64, dx: f64, dy: f64, dw: f64, dh: f64) {
+    provide { macui.AppKit } {
+        let b = macui.bounds(this)
+        let st = audio_snapshot()
+        let n: u64 = 20
+        let bw = 2.6
+        let gap = (b.w - n.to_f64() * bw) / std.f64.max(1.0, (n - 1).to_f64())
+        let col = if st.recording { macui.col_primary() } else { macui.white(1.0, 0.24) }
+        for i in 0u64..n {
+            let idx = if st.waveform.len() >= 24 { i + 4 } else { 0 }
+            let amp = if st.recording && idx < st.waveform.len() {
+                st.waveform[idx].to_f64()
+            } else {
+                // Subtle idle wave shape
+                let ph = (i.to_f64() - 9.5) / 9.5
+                0.22 + 0.25 * (1.0 - ph * ph)
+            }
+            let h = std.f64.max(3.0, amp * (b.h - 4.0))
+            let x = i.to_f64() * (bw + gap)
+            let y = (b.h - h) * 0.5
+            macui.fill_round(macui.rect(x, y, bw, h), 1.3, col)
+        }
+    }
+}
+
+// ---- Segmented Control View (Notes | Enhanced | Transcript) ----
+
+@c_fn("rc_seg_draw")
+pub fn rc_seg_draw(this: u64, cmd: u64, dx: f64, dy: f64, dw: f64, dh: f64) {
+    provide { macui.AppKit } {
+        let b = macui.bounds(this)
+        let names = macui.prop(this, c"rcSegNames")
+        let chosen = macui.prop(this, c"rcSegValue")
+        macui.draw_segment(b, names, chosen)
+    }
+}
+
+@c_fn("rc_seg_mouse")
+pub fn rc_seg_mouse(this: u64, cmd: u64, event: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys, tinyasr.Blas } {
+            let names = macui.prop(this, c"rcSegNames")
+            let n = macui.count(names)
+            if n == 0 { return }
+            let part = macui.event_point(this, event).x / std.f64.max(1.0, macui.bounds(this).w) * n.to_f64()
+            let chosen = std.f64.clamp(std.f64.floor(part), 0.0, n.to_f64() - 1.0).to_u64()
+            macui.set_word(this, c"rcSegValue", chosen)
+            macui.redraw(this)
+            let kind = macui.prop(this, c"rcSegKind")
+            if kind == 0 {
+                // Main view switcher: 0 = Notes, 1 = Enhanced, 2 = Transcript
+                show_tab(chosen)
+            }
+        }
+    }
+}
+
+// ---- Main Window Construction ----
+
+pub fn main_window() -> u64 needs { macui.AppKit } {
+    let wc = macui.global(c"rcMainWin")
+    if wc == 0 { 0 } else { macui.msg(wc, c"window") }
+}
+
+pub fn ensure_active_note() -> MeetingNote needs { std.sys.Env, std.sys.Fs, std.sys.Clock, macui.AppKit } {
+    let st = ui_state()
+    if !st.active_note_id.is_empty() {
+        if load_note(st.active_note_id) is .Some(n) { return n }
+    }
+    let all = list_notes()
+    if !all.is_empty() {
+        let first = all[0].clone()
+        edit_ui() { u => u.active_note_id = first.id.clone() }
+        return first
+    }
+    create_new_note("")
+}
+
+pub fn random_bits() -> u64 needs { macui.AppKit } {
+    (macui.AppKit.random().to_u64() << 32) | macui.AppKit.random().to_u64()
+}
+
+/// A new note on disk, not shown yet. Its id is empty when it couldn't be saved.
+pub fn new_note(title: str) -> MeetingNote needs { std.sys.Env, std.sys.Fs, std.sys.Clock, macui.AppKit } {
+    let s = load_settings()
+    let now = now_iso()
+    let note = MeetingNote {
+        id: new_id("note", now, random_bits()),
+        title: if title.trim().is_empty() { "Untitled Meeting" } else { title.trim() },
+        created_at: now.clone(),
+        updated_at: now,
+        language: s.language.clone(),
+        template: s.default_template.clone(),
+    }
+    if !add_note(note) { note.id = "" }
+    note
+}
+
+pub fn create_new_note(title: str) -> MeetingNote needs { std.sys.Env, std.sys.Fs, std.sys.Clock, macui.AppKit } {
+    if !flush_editor_to_disk() { return MeetingNote {} }
+    let note = new_note(title)
+    if note.id.is_empty() {
+        macui.notify("Can't save notes")
+        return note
+    }
+    edit_ui() { u => u.active_tab = 0 }
+    open_note(note.id)
+    note
+}
+
+/// Makes a note the open one. An answer about the one before goes away with it.
+pub fn open_note(id: str) needs { macui.AppKit } {
+    edit_ui() { u =>
+        if u.active_note_id != id {
+            u.ask_answer = ""
+            u.ask_id += 1
+        }
+        u.active_note_id = id.clone()
+    }
+}
+
+priv fn build_main_window() -> u64 needs { macui.AppKit, RecorSys } {
+    let v = macui.work_area()
+    let r = macui.rect(v.mid_x() - WIN_W * 0.5, v.mid_y() - WIN_H * 0.5, WIN_W, WIN_H)
+    let win = macui.chrome_window_new(r, c"Recor", true, macui.col_surface())
+    macui.call_pt(win, c"setMinSize:", macui.pt(900.0, 580.0))
+    let wc = macui.AppKit.autorelease(macui.msg1(macui.alloc(c"RecorWindow"), c"initWithWindow:", win))
+    macui.call1(win, c"setDelegate:", wc)
+
+    let root = macui.msg(win, c"contentView")
+    macui.backdrop(root, macui.col_surface())
+    let b = macui.bounds(root)
+
+    // 1. Left Sidebar (matches Lancet Settings obsidian sidebar)
+    let side = macui.card_new(macui.rect(0.0, 0.0, SIDE_W, b.h), macui.col_sidebar(), 0, 0.0, 0.0)
+    macui.stretch(side, macui.GROW_H)
+    let _ = macui.block_view(side, macui.rect(SIDE_W - 1.0, 0.0, 1.0, b.h), macui.col_line())
+    macui.stretch(macui.last(macui.msg(side, c"subviews")), macui.GROW_H)
+    macui.add(root, side)
+    macui.set_prop(wc, c"rcSide", side)
+
+    // Brand row under traffic lights + New Note button
+    let badge_v = macui.view_new(c"NSImageView", macui.rect(16.0, b.h - 68.0, 20.0, 20.0))
+    macui.call1(badge_v, c"setImage:", recor_badge(20.0))
+    macui.stretch(badge_v, macui.STICK_TOP)
+    macui.add(side, badge_v)
+    let brand = macui.label(side, macui.lit(c"Recor"), macui.rect(42.0, b.h - 67.0, 86.0, 18.0), macui.font(14.0, macui.SEMIBOLD), macui.col_text())
+    macui.stretch(brand, macui.STICK_TOP)
+    let new_btn = macui.action_button(wc, side, c" New", c"square.and.pencil", false, c"actNewNote:", macui.rect(SIDE_W - 84.0, b.h - 72.0, 70.0, 26.0))
+    macui.stretch(new_btn, macui.STICK_TOP)
+
+    // Sidebar Search Pill
+    let search_card = macui.card_new(macui.rect(14.0, b.h - 112.0, SIDE_W - 28.0, 30.0), macui.col_panel(), macui.col_line(), 8.0, 0.85)
+    macui.stretch(search_card, macui.STICK_TOP)
+    macui.symbol_view(search_card, macui.rect(9.0, 8.0, 13.0, 13.0), c"magnifyingglass", 11.5, macui.MEDIUM, macui.col_muted())
+    let search = macui.view_new(c"NSTextField", macui.rect(28.0, 5.0, SIDE_W - 64.0, 19.0))
+    macui.call1(search, c"setBordered:", 0)
+    macui.call1(search, c"setDrawsBackground:", 0)
+    macui.call1(search, c"setFocusRingType:", 1)
+    macui.call1(search, c"setFont:", macui.font(12.0, macui.REGULAR))
+    macui.call1(search, c"setTextColor:", macui.col_text())
+    macui.call1(search, c"setPlaceholderString:", macui.lit(c"Search notes…"))
+    macui.call1(search, c"setDelegate:", wc)
+    macui.add(search_card, search)
+    macui.add(side, search_card)
+    macui.set_prop(wc, c"rcSearch", search)
+
+    // Sidebar Notes List Host
+    let list_host = macui.view_new(c"NSScrollView", macui.rect(0.0, 44.0, SIDE_W - 1.0, b.h - 166.0))
+    macui.call1(list_host, c"setHasVerticalScroller:", 1)
+    macui.call1(list_host, c"setAutohidesScrollers:", 1)
+    macui.call1(list_host, c"setScrollerStyle:", 1)
+    macui.call1(list_host, c"setDrawsBackground:", 0)
+    macui.call1(list_host, c"setBorderType:", 0)
+    macui.call1(list_host, c"setDocumentView:", macui.view_new(c"NSView", macui.rect(0.0, 0.0, SIDE_W - 1.0, b.h - 166.0)))
+    macui.stretch(list_host, macui.GROW_H)
+    macui.add(side, list_host)
+    macui.set_prop(wc, c"rcListHost", list_host)
+
+    // Sidebar Footer (version + Settings gear)
+    let _ = macui.block_view(side, macui.rect(0.0, 42.0, SIDE_W - 1.0, 1.0), macui.col_divide())
+    let _ = macui.label(side, macui.lit(c"Recor 0.1"), macui.rect(16.0, 13.0, 160.0, 16.0), macui.font(11.0, macui.REGULAR), macui.white(0.46, 1.0))
+    let _ = macui.icon_button(wc, side, c"gearshape", c"Preferences (⌘,)", c"actOpenPrefs:", macui.rect(SIDE_W - 40.0, 8.0, 26.0, 26.0))
+
+    // 2. Right Workspace Container
+    let main_w = b.w - SIDE_W
+    let work = macui.view_new(c"NSView", macui.rect(SIDE_W, 0.0, main_w, b.h))
+    macui.stretch(work, macui.GROW_W + macui.GROW_H)
+    macui.add(root, work)
+    macui.set_prop(wc, c"rcWork", work)
+
+    // 2a. Top Chrome Bar (exact Lancet 48pt dark chrome bar)
+    let top = macui.block_view(work, macui.rect(0.0, b.h - TOP_H, main_w, TOP_H), macui.col_chrome())
+    macui.stretch(top, macui.GROW_W + macui.STICK_TOP)
+    let top_line = macui.block_view(top, macui.rect(0.0, 0.0, main_w, 1.0), macui.col_hairline())
+    macui.stretch(top_line, macui.GROW_W)
+
+    // Segmented View Switcher: Notes | Enhanced | Transcript
+    let seg = macui.view_new(c"RecorSegment", macui.rect(18.0, 10.0, 246.0, 28.0))
+    macui.set_prop(seg, c"rcSegNames", macui.array([macui.lit(c"Notes"), macui.lit(c"Enhanced"), macui.lit(c"Transcript")]))
+    macui.set_word(seg, c"rcSegValue", 0)
+    macui.set_word(seg, c"rcSegKind", 0)
+    macui.add(top, seg)
+    macui.set_prop(wc, c"rcViewSeg", seg)
+
+    // Template Pill Button
+    let tpl_btn = macui.action_button(wc, top, c" Auto / General", c"sparkles", false, c"actCycleTemplate:", macui.rect(276.0, 10.0, 138.0, 28.0))
+    macui.set_prop(wc, c"rcTplBtn", tpl_btn)
+
+    // Top-right Action Buttons (Ask ⌘J, Palette ⌘K, Copy, Primary Red Enhance ⇧⌘G)
+    let tr = macui.view_new(c"NSView", macui.rect(main_w - 318.0, 0.0, 304.0, TOP_H))
+    macui.stretch(tr, macui.STICK_RIGHT)
+    let _ = macui.icon_button(wc, tr, c"bubble.left.and.text.bubble.right", c"Ask Recor (⌘J)", c"actToggleAsk:", macui.rect(0.0, 10.0, 28.0, 28.0))
+    let _ = macui.icon_button(wc, tr, c"command", c"Quick Actions (⌘K)", c"actOpenPalette:", macui.rect(34.0, 10.0, 28.0, 28.0))
+    let _ = macui.block_view(tr, macui.rect(70.0, 15.0, 1.0, 18.0), macui.white(1.0, 0.14))
+    let _ = macui.action_button(wc, tr, c" Copy", c"doc.on.doc", false, c"actCopyNote:", macui.rect(82.0, 10.0, 74.0, 28.0))
+    let _ = macui.action_button(wc, tr, c" Enhance", c"wand.and.stars", true, c"actEnhance:", macui.rect(164.0, 10.0, 96.0, 28.0))
+    let _ = macui.icon_button(wc, tr, c"trash", c"Delete Note", c"actDeleteNote:", macui.rect(268.0, 10.0, 28.0, 28.0))
+    macui.add(top, tr)
+
+    // 2b. Bottom Status Footer (exact Lancet 38pt dark footer)
+    let foot = macui.block_view(work, macui.rect(0.0, 0.0, main_w, FOOT_H), macui.col_footer())
+    macui.stretch(foot, macui.GROW_W + macui.STICK_BOTTOM)
+    let foot_line = macui.block_view(foot, macui.rect(0.0, FOOT_H - 1.0, main_w, 1.0), macui.col_hairline())
+    macui.stretch(foot_line, macui.GROW_W)
+
+    let dot = macui.block_view(foot, macui.rect(18.0, 15.0, 8.0, 8.0), macui.col_green())
+    macui.round_layer(dot, 4.0)
+    macui.set_prop(wc, c"rcStatusDot", dot)
+    let status_lbl = macui.label(foot, macui.lit(c"Ready"), macui.rect(34.0, 11.0, 340.0, 16.0), macui.font(11.5, macui.MEDIUM), macui.col_muted())
+    macui.set_prop(wc, c"rcStatusLbl", status_lbl)
+
+    let fr = macui.view_new(c"NSView", macui.rect(main_w - 306.0, 0.0, 290.0, FOOT_H))
+    macui.stretch(fr, macui.STICK_RIGHT)
+    let _ = macui.keycap(fr, c"⌘J", 0.0, 8.5)
+    let _ = macui.label(fr, macui.lit(c"Ask"), macui.rect(32.0, 11.0, 34.0, 16.0), macui.font(11.5, macui.REGULAR), macui.col_muted())
+    let _ = macui.keycap(fr, c"⇧⌘G", 72.0, 8.5)
+    let _ = macui.label(fr, macui.lit(c"Enhance"), macui.rect(118.0, 11.0, 56.0, 16.0), macui.font(11.5, macui.REGULAR), macui.col_muted())
+    let _ = macui.keycap(fr, c"⌘R", 180.0, 8.5)
+    let _ = macui.label(fr, macui.lit(c"Record"), macui.rect(214.0, 11.0, 54.0, 16.0), macui.font(11.5, macui.REGULAR), macui.col_muted())
+    macui.add(foot, fr)
+
+    // 2c. Center Editorial Canvas (Granola Notepad + Enhanced + Transcript)
+    let canvas_h = b.h - TOP_H - FOOT_H
+    let canvas = macui.view_new(c"NSView", macui.rect(0.0, FOOT_H, main_w, canvas_h))
+    macui.stretch(canvas, macui.GROW_W + macui.GROW_H)
+    macui.add(work, canvas)
+    macui.set_prop(wc, c"rcCanvas", canvas)
+
+    // Editable Meeting Title
+    let title_f = macui.view_new(c"NSTextField", macui.rect(42.0, canvas_h - 58.0, main_w - 84.0, 34.0))
+    macui.call1(title_f, c"setBordered:", 0)
+    macui.call1(title_f, c"setDrawsBackground:", 0)
+    macui.call1(title_f, c"setFocusRingType:", 1)
+    macui.call1(title_f, c"setFont:", macui.font(24.0, macui.SEMIBOLD))
+    macui.call1(title_f, c"setTextColor:", macui.col_text())
+    macui.call1(title_f, c"setPlaceholderString:", macui.lit(c"Meeting title…"))
+    macui.call1(title_f, c"setDelegate:", wc)
+    macui.stretch(title_f, macui.GROW_W + macui.STICK_TOP)
+    macui.add(canvas, title_f)
+    macui.set_prop(wc, c"rcTitleField", title_f)
+
+    // Meta line (Date · Duration · Language · Segments)
+    let meta_lbl = macui.label(canvas, macui.lit(c"Today · 00:00 · English"), macui.rect(44.0, canvas_h - 82.0, main_w - 190.0, 18.0), macui.font(12.0, macui.REGULAR), macui.col_muted())
+    macui.stretch(meta_lbl, macui.GROW_W + macui.STICK_TOP)
+    macui.add(canvas, meta_lbl)
+    macui.set_prop(wc, c"rcMetaLbl", meta_lbl)
+    let audio_btn = macui.action_button(wc, canvas, c" Audio", c"waveform", false, c"actShowAudio:", macui.rect(main_w - 120.0, canvas_h - 86.0, 78.0, 26.0))
+    macui.call1(audio_btn, c"setToolTip:", macui.lit(c"Show the audio in Finder"))
+    macui.stretch(audio_btn, macui.STICK_RIGHT + macui.STICK_TOP)
+    macui.set_prop(wc, c"rcAudioBtn", audio_btn)
+
+    let meta_div = macui.block_view(canvas, macui.rect(42.0, canvas_h - 94.0, main_w - 84.0, 1.0), macui.col_divide())
+    macui.stretch(meta_div, macui.GROW_W + macui.STICK_TOP)
+
+    // Scrollable Editor Body (NSScrollView + NSTextView for Notes/Enhanced/Transcript)
+    let scroll_r = macui.rect(38.0, 82.0, main_w - 76.0, canvas_h - 186.0)
+    let sv = macui.view_new(c"NSScrollView", scroll_r)
+    macui.call1(sv, c"setHasVerticalScroller:", 1)
+    macui.call1(sv, c"setDrawsBackground:", 0)
+    macui.call1(sv, c"setBorderType:", 0)
+    macui.stretch(sv, macui.GROW_W + macui.GROW_H)
+
+    let tv = macui.view_new(c"RecorEditor", macui.rect(0.0, 0.0, scroll_r.w, scroll_r.h))
+    macui.call1(tv, c"setDrawsBackground:", 0)
+    macui.call1(tv, c"setFont:", macui.font(14.0, macui.REGULAR))
+    macui.call1(tv, c"setTextColor:", macui.col_text())
+    macui.call1(tv, c"setInsertionPointColor:", macui.col_primary())
+    macui.call1(tv, c"setRichText:", 0)
+    macui.call1(tv, c"setAllowsUndo:", 1)
+    macui.call1(tv, c"setVerticallyResizable:", 1)
+    macui.call1(tv, c"setHorizontallyResizable:", 0)
+    macui.call_pt(tv, c"setTextContainerInset:", macui.pt(4.0, 8.0))
+    macui.call1(tv, c"setDelegate:", wc)
+    macui.call1(sv, c"setDocumentView:", tv)
+    macui.add(canvas, sv)
+    macui.set_prop(wc, c"rcScroll", sv)
+    macui.set_prop(wc, c"rcTextView", tv)
+
+    // 2d. Ask Recor Floating Card (⌘J, hidden by default)
+    let ask_w = 560.0
+    let ask_h = 152.0
+    let ask_card = macui.floating_card(macui.rect(std.f64.floor((main_w - ask_w) * 0.5), 76.0, ask_w, ask_h), 0.52)
+    macui.stretch(ask_card, macui.STICK_LEFT + macui.STICK_RIGHT + macui.STICK_BOTTOM)
+    macui.symbol_view(ask_card, macui.rect(14.0, ask_h - 32.0, 16.0, 16.0), c"sparkles", 13.0, macui.MEDIUM, macui.col_primary())
+    let ask_in = macui.view_new(c"NSTextField", macui.rect(36.0, ask_h - 34.0, ask_w - 118.0, 22.0))
+    macui.call1(ask_in, c"setBordered:", 0)
+    macui.call1(ask_in, c"setDrawsBackground:", 0)
+    macui.call1(ask_in, c"setFocusRingType:", 1)
+    macui.call1(ask_in, c"setFont:", macui.font(13.5, macui.REGULAR))
+    macui.call1(ask_in, c"setTextColor:", macui.col_text())
+    macui.call1(ask_in, c"setPlaceholderString:", macui.lit(c"Ask anything about this meeting or past calls…"))
+    macui.aim(ask_in, wc, c"actAskSubmit:")
+    // only Return asks, not leaving the field
+    macui.call1(macui.msg(ask_in, c"cell"), c"setSendsActionOnEndEditing:", 0)
+    macui.add(ask_card, ask_in)
+    let _ = macui.action_button(wc, ask_card, c" Ask", c"arrow.up.circle.fill", true, c"actAskSubmit:", macui.rect(ask_w - 74.0, ask_h - 36.0, 62.0, 24.0))
+    let _ = macui.block_view(ask_card, macui.rect(12.0, ask_h - 44.0, ask_w - 24.0, 1.0), macui.col_divide())
+    let ask_out = macui.label(ask_card, macui.ns(ASK_HINT), macui.rect(14.0, 10.0, ask_w - 28.0, ask_h - 60.0), macui.font(12.0, macui.REGULAR), macui.col_muted())
+    macui.call1(ask_out, c"setUsesSingleLineMode:", 0)
+    macui.call1(ask_out, c"setLineBreakMode:", 0)
+    macui.call1(ask_out, c"setMaximumNumberOfLines:", 5)
+    macui.call1(ask_card, c"setHidden:", 1)
+    macui.add(canvas, ask_card)
+    macui.set_prop(wc, c"rcAskCard", ask_card)
+    macui.set_prop(wc, c"rcAskInput", ask_in)
+    macui.set_prop(wc, c"rcAskOutput", ask_out)
+
+    // 2e. Floating Bottom Recorder Dock (Signature Lancet Floating Dock Aesthetic!)
+    let dock_w = 560.0
+    let dock_h = 48.0
+    let dock = macui.floating_card(macui.rect(std.f64.floor((main_w - dock_w) * 0.5), 14.0, dock_w, dock_h), 0.50)
+    macui.stretch(dock, macui.STICK_LEFT + macui.STICK_RIGHT + macui.STICK_BOTTOM)
+
+    let rec_btn = macui.action_button(wc, dock, c" Record", c"record.circle", true, c"actToggleRecord:", macui.rect(10.0, 9.0, 92.0, 30.0))
+    macui.set_prop(wc, c"rcRecBtn", rec_btn)
+
+    let wave = macui.view_new(c"RecorWaveView", macui.rect(112.0, 10.0, 96.0, 28.0))
+    macui.add(dock, wave)
+    macui.set_prop(wc, c"rcWave", wave)
+
+    let timer_lbl = macui.label(dock, macui.lit(c"00:00"), macui.rect(216.0, 15.0, 48.0, 18.0), macui.digits(12.5, macui.SEMIBOLD), macui.col_text())
+    macui.set_prop(wc, c"rcTimerLbl", timer_lbl)
+
+    let _ = macui.block_view(dock, macui.rect(270.0, 13.0, 1.0, 22.0), macui.white(1.0, 0.14))
+
+    let live_lbl = macui.label(dock, macui.lit(c"Record, or drop an audio file here"), macui.rect(280.0, 16.0, 212.0, 16.0), macui.font(11.5, macui.REGULAR), macui.col_muted())
+    macui.call1(live_lbl, c"setLineBreakMode:", 4)
+    macui.set_prop(wc, c"rcLiveLbl", live_lbl)
+
+    let lang_btn = macui.action_button(wc, dock, c" Auto", c"globe", false, c"actToggleLang:", macui.rect(dock_w - 70.0, 10.0, 60.0, 28.0))
+    macui.set_prop(wc, c"rcLangBtn", lang_btn)
+
+    macui.add(canvas, dock)
+    macui.set_prop(wc, c"rcDock", dock)
+
+    // 2f. Shown over it all while a file is dragged into the window
+    let drop = macui.card_new(b, macui.rgb(0.090, 0.090, 0.102, 0.92), macui.col_primary(), 13.0, 2.0)
+    macui.stretch(drop, macui.GROW_W + macui.GROW_H)
+    let hint = macui.view_new(c"NSView", macui.rect(std.f64.floor((b.w - 360.0) * 0.5), std.f64.floor((b.h - 96.0) * 0.5), 360.0, 96.0))
+    macui.stretch(hint, macui.STICK_LEFT + macui.STICK_RIGHT + macui.STICK_TOP + macui.STICK_BOTTOM)
+    macui.symbol_view(hint, macui.rect(160.0, 54.0, 40.0, 40.0), c"waveform.badge.plus", 28.0, macui.MEDIUM, macui.col_primary())
+    let t1 = macui.label(hint, macui.lit(c"Drop to transcribe"), macui.rect(0.0, 24.0, 360.0, 22.0), macui.font(16.0, macui.SEMIBOLD), macui.col_text())
+    let t2 = macui.label(hint, macui.lit(c"Each audio or video file becomes a new note"), macui.rect(0.0, 2.0, 360.0, 17.0), macui.font(12.0, macui.REGULAR), macui.col_muted())
+    macui.call1(t1, c"setAlignment:", 1)
+    macui.call1(t2, c"setAlignment:", 1)
+    macui.add(drop, hint)
+    macui.call1(drop, c"setHidden:", 1)
+    macui.add(root, drop)
+    macui.set_prop(wc, c"rcDropCard", drop)
+    macui.call1(win, c"registerForDraggedTypes:", macui.array([macui.lit(c"public.file-url")]))
+
+    wc
+}
+
+/// Saves what the user typed since the last save, into the note it was typed in. False when that fails; the
+/// text then stays in the window until it works.
+pub fn flush_editor_to_disk() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, macui.AppKit } {
+    let wc = macui.global(c"rcMainWin")
+    if wc == 0 { return true }
+    let st = ui_state()
+    if (!st.dirty_title && !st.dirty_body) || st.shown_note.is_empty() { return true }
+    let title = macui.text_of(macui.msg(macui.prop(wc, c"rcTitleField"), c"stringValue")).trim()
+    let body = macui.text_of(macui.msg(macui.prop(wc, c"rcTextView"), c"string"))
+    if read_note(recor_home(), st.shown_note) is .Missing {
+        // the file was removed behind Recor's back; what is typed in it is still worth keeping
+        let now = now_iso()
+        let _ = save_note(MeetingNote { id: st.shown_note.clone(), created_at: now })
+    }
+    let saved = update_note(st.shown_note, now_iso()) { n =>
+        if st.dirty_title && !title.is_empty() { n.title = title.clone() }
+        if st.dirty_body && st.shown_tab == 0 { n.user_notes = body.clone() }
+        if st.dirty_body && st.shown_tab == 1 { n.enhanced_notes = body.clone() }
+    }
+    edit_ui() { u =>
+        if saved { u.dirty_title = false; u.dirty_body = false }
+        u.unsaved = !saved
+    }
+    if !saved {
+        macui.set_text(macui.prop(wc, c"rcStatusLbl"), "Your last changes can't be saved to disk. They stay here until it works.")
+        if !st.unsaved { macui.notify("Not saved") }
+    }
+    saved
+}
+
+priv const ROW_H: f64 = 56.0
+priv const ROWS_MAX: u64 = 300 // more are found by searching
+
+priv fn rebuild_sidebar(wc: u64, active_id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, macui.AppKit } {
+    let scroll = macui.prop(wc, c"rcListHost")
+    if scroll == 0 { return }
+    let host = macui.msg(scroll, c"documentView")
+    let st = ui_state()
+    let aud = audio_snapshot()
+    let all = list_notes()
+    let now = now_iso()
+    let shown: Vec<MeetingNote> = []
+    for n in all {
+        if shown.len() < ROWS_MAX && note_matches(n, st.search_query) { shown.push(n.clone()) }
+    }
+    let ids: Vec<str> = []
+    for n in shown { ids.push(n.id.clone()) }
+    edit_ui() { u => u.note_ids = ids.clone() }
+
+    // as long as the list, and scrolled as far from the top as it was
+    let view = macui.size_of(scroll, c"contentSize")
+    let from_top = macui.bounds(host).h - macui.rect_of(scroll, c"documentVisibleRect").max_y()
+    let tall = std.f64.max(view.y, 40.0 + shown.len().to_f64() * ROW_H)
+    macui.clear_views(host)
+    macui.call_pt(host, c"setFrameSize:", macui.pt(view.x, tall))
+    macui.call_pt(host, c"scrollPoint:", macui.pt(0.0, std.f64.max(0.0, tall - std.f64.max(0.0, from_top) - view.y)))
+
+    let y = tall - 10.0
+    let _ = macui.label(host, macui.lit(c"NOTES"), macui.rect(18.0, y - 14.0, 120.0, 14.0), macui.font(10.5, macui.SEMIBOLD), macui.white(0.42, 1.0))
+    y -= 24.0
+
+    for i in 0u64..shown.len() {
+        let n = shown[i]
+        let row_h = ROW_H - 2.0
+        y -= row_h
+        let selected = n.id == active_id
+        let is_rec = aud.recording && aud.active_note_id == n.id
+        let r = macui.rect(10.0, y, view.x - 20.0, row_h - 4.0)
+        let row = macui.hit_area(host, r, wc, c"actSelectNote:")
+        macui.call1(row, c"setTag:", i)
+        macui.round_layer(row, 8.0)
+        if selected {
+            macui.backdrop(row, macui.col_raised())
+            macui.border(row, 0.75, macui.white(1.0, 0.10))
+        } else {
+            macui.backdrop(row, macui.clear())
+        }
+        if is_rec {
+            let rdot = macui.block_view(row, macui.rect(10.0, 13.0, 7.0, 7.0), macui.col_primary())
+            macui.round_layer(rdot, 3.5)
+        }
+        let tx = if is_rec { 22.0 } else { 11.0 }
+        let t_lbl = macui.label(
+            row, macui.ns(n.title), macui.rect(tx, 8.0, r.w - tx - 10.0, 17.0),
+            macui.font(12.5, if selected { macui.MEDIUM } else { macui.REGULAR }),
+            if selected { macui.col_text() } else { macui.white(0.84, 1.0) },
+        )
+        macui.call1(t_lbl, c"setLineBreakMode:", 4)
+        let sub = "${date_label(n.created_at, now)} · ${format_mmss(n.duration_sec)} · ${std.text.upper(note_languages(n))}"
+        let s_lbl = macui.label(row, macui.ns(sub), macui.rect(11.0, 27.0, r.w - 20.0, 14.0), macui.font(11.0, macui.REGULAR), macui.col_muted())
+        macui.call1(s_lbl, c"setLineBreakMode:", 4)
+        y -= 2.0
+    }
+}
+
+/// Sets a text view's text only when it differs: setting it moves the cursor to the end. Undo starts afresh,
+/// or it would put one note's text into another.
+priv fn set_editor(tv: u64, text: str) needs { macui.AppKit } {
+    if macui.text_of(macui.msg(tv, c"string")) == text { return }
+    macui.call1(tv, c"setString:", macui.ns(text))
+    macui.call(macui.msg(tv, c"undoManager"), c"removeAllActions")
+}
+
+priv fn set_field(field: u64, text: str) needs { macui.AppKit } {
+    if macui.text_of(macui.msg(field, c"stringValue")) != text { macui.set_text(field, text) }
+}
+
+/// The transcript tab: what the note has, then what is being said now.
+priv fn transcript_body(note: MeetingNote, aud: AudioRingState) -> str needs { std.sys.Env, std.sys.Fs } {
+    let live = aud.recording && aud.active_note_id == note.id
+    let out = note_transcript_text(note)
+    if live {
+        let offset = note.duration_sec.to_f32()
+        for l in aud.live_lines { out.push("[${format_timestamp_f32(l.start_sec + offset)}] ${l.said_by()}${l.text}\n") }
+        for ch in 0u64..aud.partials.len() {
+            if !aud.partials[ch].is_empty() { out.push("${speaker_name(ch)}: ${aud.partials[ch]} …\n") }
+        }
+        if out.is_empty() { return "Listening…" }
+        return out
+    }
+    if !out.is_empty() { return out }
+    for r in list_recordings(recor_home()) {
+        if r.note_id != note.id { continue }
+        if aud.jobs.contains(r.id) { return if aud.recording { "Transcribing…" } else { aud.status_label.clone() } }
+        if !r.error.is_empty() { return r.error.clone() }
+    }
+    if !note.recordings.is_empty() { return NO_SPEECH.clone() }
+    "No transcript yet.\n\nClick Record below (⌘R) to transcribe your microphone and this Mac's sound, or drop an audio file on this window."
+}
+
+priv fn show_body(wc: u64, note: MeetingNote, st: UiState, aud: AudioRingState) needs { std.sys.Env, std.sys.Fs, macui.AppKit } {
+    let tv = macui.prop(wc, c"rcTextView")
+    if st.active_tab == 2 {
+        // stay at the end while text comes in, unless the user scrolled up
+        let seen = macui.rect_of(tv, c"visibleRect")
+        let at_end = seen.max_y() >= macui.bounds(tv).h - 40.0
+        macui.call1(tv, c"setEditable:", 0)
+        set_editor(tv, transcript_body(note, aud))
+        if at_end && aud.recording { macui.call1(tv, c"scrollToEndOfDocument:", 0) }
+        return
+    }
+    let waiting = st.active_tab == 1 && (note.enhanced_notes.is_empty() || st.enhancing == note.id)
+    macui.call1(tv, c"setEditable:", if waiting { 0 } else { 1 })
+    if !waiting {
+        set_editor(tv, if st.active_tab == 0 { note.user_notes } else { note.enhanced_notes })
+    } else if st.enhancing == note.id {
+        set_editor(tv, "Enhancing…")
+    } else if resolve_api_endpoint(load_settings()).0.is_empty() {
+        set_editor(tv, NO_MODEL)
+    } else {
+        set_editor(tv, "No enhanced notes yet.\n\nClick Enhance (⇧⌘G) to combine your notes and the transcript with the ${find_template(note.template).name} template.")
+    }
+}
+
+/// Recording controls and status: everything that changes while recording.
+priv fn show_recorder(wc: u64, note: MeetingNote, aud: AudioRingState, cfg: Settings) needs { macui.AppKit } {
+    let rec_btn = macui.prop(wc, c"rcRecBtn")
+    let was = macui.prop(rec_btn, c"rcShowsStop")
+    let now_stop: u64 = if aud.recording { 2 } else { 1 }
+    if was != now_stop {
+        macui.set_word(rec_btn, c"rcShowsStop", now_stop)
+        macui.call1(rec_btn, c"setTitle:", if aud.recording { macui.lit(c" Stop") } else { macui.lit(c" Record") })
+        macui.call1(rec_btn, c"setImage:", if aud.recording { macui.icon(c"stop.fill", 12.0, macui.SEMIBOLD) } else { macui.icon(c"record.circle", 12.5, macui.SEMIBOLD) })
+        macui.backdrop(rec_btn, if aud.recording { macui.col_red(1.0) } else { macui.col_primary() })
+        macui.backdrop(macui.prop(wc, c"rcStatusDot"), if aud.recording { macui.col_primary() } else { macui.col_green() })
+    }
+    set_field(macui.prop(wc, c"rcTimerLbl"), format_mmss(if aud.recording { aud.seconds() } else { note.duration_sec }))
+    let (who, saying) = aud.speaking()
+    let live = if aud.recording && !who.is_empty() {
+        "$who: ${tail_words(saying, 48)}"
+    } else if aud.recording || aud.waiting || aud.finalizing() {
+        aud.status_label.clone()
+    } else {
+        "Record, or drop an audio file here"
+    }
+    set_field(macui.prop(wc, c"rcLiveLbl"), live)
+    let lang = if cfg.language == "auto" { "detects the language" } else { std.text.upper(cfg.language) }
+    let status = if !aud.last_error.is_empty() {
+        aud.last_error.clone()
+    } else if aud.recording {
+        "Recording · ${source_text(aud)}"
+    } else {
+        "Ready · $lang · transcribed on this Mac"
+    }
+    set_field(macui.prop(wc, c"rcStatusLbl"), status)
+    macui.redraw(macui.prop(wc, c"rcWave"))
+}
+
+/// Which sources a recording really hears.
+pub fn source_text(aud: AudioRingState) -> str {
+    "microphone ${source_word(aud.mic_state)}, system audio ${source_word(aud.sys_state)}"
+}
+priv fn source_word(state: str) -> str {
+    if state == "denied" { "has no permission" } else if state == "error" { "failed" } else if state == "stalled" { "silent" } else { state.clone() }
+}
+
+pub fn refresh_workspace() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, macui.AppKit } {
+    let wc = macui.global(c"rcMainWin")
+    if wc == 0 { return }
+    // text that isn't on disk is nowhere else: don't load anything over it
+    if !flush_editor_to_disk() { return }
+    let note = ensure_active_note()
+    let st = ui_state()
+    let aud = audio_snapshot()
+    let cfg = load_settings()
+
+    rebuild_sidebar(wc, note.id)
+
+    set_field(macui.prop(wc, c"rcTitleField"), note.title)
+    let tpl = find_template(note.template)
+    let meta = "${date_label(note.created_at, now_iso())}  ·  ${format_mmss(note.duration_sec)}  ·  ${std.text.upper(note_languages(note))}  ·  ${tpl.name}"
+    macui.set_text(macui.prop(wc, c"rcMetaLbl"), meta)
+    macui.call1(macui.prop(wc, c"rcAudioBtn"), c"setHidden:", if note_audio(recor_home(), note).is_empty() { 1 } else { 0 })
+
+    let seg = macui.prop(wc, c"rcViewSeg")
+    macui.set_word(seg, c"rcSegValue", st.active_tab)
+    macui.redraw(seg)
+
+    macui.call1(macui.prop(wc, c"rcTplBtn"), c"setTitle:", macui.ns(" ${tpl.name}"))
+    let lang_lbl = if cfg.language == "auto" { "Auto" } else { std.text.upper(cfg.language) }
+    macui.call1(macui.prop(wc, c"rcLangBtn"), c"setTitle:", macui.ns(" $lang_lbl"))
+
+    show_body(wc, note, st, aud)
+    edit_ui() { u =>
+        u.shown_note = note.id.clone()
+        u.shown_tab = u.active_tab
+        u.dirty_title = false
+        u.dirty_body = false
+    }
+
+    macui.call1(macui.prop(wc, c"rcAskCard"), c"setHidden:", if st.ask_open { 0 } else { 1 })
+    set_field(macui.prop(wc, c"rcAskOutput"), if st.ask_answer.is_empty() { ASK_HINT } else { st.ask_answer })
+
+    show_recorder(wc, note, aud, cfg)
+}
+
+/// New live text: leaves the notepad alone, so typing during a recording isn't disturbed.
+@c_fn("rc_live_refresh")
+pub fn rc_live_refresh(b: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit } {
+            refresh_live_pill()
+            let wc = macui.global(c"rcMainWin")
+            if wc == 0 { return }
+            let st = ui_state()
+            if load_note(st.shown_note) is .Some(note) {
+                let aud = audio_snapshot()
+                show_recorder(wc, note, aud, load_settings())
+                if st.active_tab == 2 && st.shown_tab == 2 { show_body(wc, note, st, aud) }
+            }
+        }
+    }
+}
+
+pub fn show_workspace() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, macui.AppKit, RecorSys } {
+    if macui.global(c"rcMainWin") == 0 {
+        let wc = build_main_window()
+        macui.set_global(c"rcMainWin", wc)
+        // Start lightweight 250ms UI refresh timer (only repaints waveform/timer while recording).
+        let t = macui.AppKit.d1m2(
+            macui.cls(c"NSTimer"), macui.sel(c"scheduledTimerWithTimeInterval:repeats:block:"),
+            0.25, 1, macui.block(RecorSys.timer_tick_cb().raw(), 0),
+        )
+        macui.set_global(c"rcWaveTimer", t)
+    }
+    refresh_workspace()
+    let wc = macui.global(c"rcMainWin")
+    macui.call1(wc, c"showWindow:", 0)
+    macui.bring_forward(macui.msg(wc, c"window"))
+}
+
+/// Record button in the window: records into the note that is open. From outside the window
+/// (`in_window` false) a recording gets a note of its own.
+pub fn toggle_record_action(in_window: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, macui.AppKit, RecorSys } {
+    if audio_snapshot().recording {
+        stop_recording()
+    } else if in_window {
+        let _ = flush_editor_to_disk()
+        start_recording(ensure_active_note().id, "")
+    } else {
+        let _ = record_new_note("", "")
+    }
+    refresh_workspace()
+}
+
+pub fn show_tab(tab: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, macui.AppKit } {
+    if !flush_editor_to_disk() { return }
+    edit_ui() { u => u.active_tab = tab }
+    refresh_workspace()
+}
+
+pub fn enhance_active_note() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, macui.AppKit, RecorSys } {
+    if !flush_editor_to_disk() { return }
+    let note = ensure_active_note()
+    if ui_state().enhancing == note.id { return }
+    if resolve_api_endpoint(load_settings()).0.is_empty() {
+        show_tab(1)
+        show_prefs(2)
+        return
+    }
+    edit_ui() { u => u.active_tab = 1; u.enhancing = note.id.clone() }
+    refresh_workspace()
+    in_background(RecorSys.enhance_bg_cb().raw(), macui.ns(note.id))
+}
+
+@c_fn("rc_enhance_bg")
+pub fn rc_enhance_bg(b: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys } {
+            let id = macui.text_of(macui.captured(b))
+            let why = enhance_saved_note(id, load_settings(), "")
+            edit_ui() { u => if u.enhancing == id { u.enhancing = "" } }
+            macui.on_main(RecorSys.ui_refresh_cb().raw(), 0)
+            if !why.is_empty() { edit_audio() { st => if !st.recording { st.last_error = why.clone() } } }
+            macui.notify(if why.is_empty() { "Enhanced" } else { "Not enhanced" })
+        }
+    }
+}
+
+priv fn ask_from_window(question: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, macui.AppKit, RecorSys } {
+    if question.trim().is_empty() { return }
+    edit_ui() { u => u.ask_id += 1; u.ask_answer = "Looking…" }
+    refresh_workspace()
+    let st = ui_state()
+    in_background(RecorSys.ask_bg_cb().raw(), macui.array([macui.ns(question), macui.ns(st.active_note_id), macui.boxed_int(st.ask_id)]))
+}
+
+@c_fn("rc_ask_bg")
+pub fn rc_ask_bg(b: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys } {
+            let asked = macui.captured(b)
+            let q = macui.text_of(macui.at(asked, 0))
+            let id = macui.msg(macui.at(asked, 2), c"longValue")
+            let all = list_notes()
+            let cur = load_note(macui.text_of(macui.at(asked, 1))) ?? MeetingNote {}
+            let ans = ask_recor(q, cur, all.view_of(), load_settings())
+            edit_ui() { u => if u.ask_id == id { u.ask_answer = ans.clone() } }
+            macui.on_main(RecorSys.ui_refresh_cb().raw(), 0)
+        }
+    }
+}
+
+pub fn copy_active_note() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, macui.AppKit } {
+    let _ = flush_editor_to_disk()
+    macui.copy_text_to_clipboard(note_to_markdown(ensure_active_note()))
+    macui.notify("Copied Markdown")
+}
+
+/// Shows the open note's audio in Finder.
+pub fn show_audio_files() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, macui.AppKit } {
+    let urls: Vec<u64> = []
+    for path in note_audio(recor_home(), ensure_active_note()) {
+        urls.push(macui.msg1(macui.cls(c"NSURL"), c"fileURLWithPath:", macui.ns(path)))
+    }
+    if urls.is_empty() { macui.notify("No audio"); return }
+    macui.call1(macui.msg(macui.cls(c"NSWorkspace"), c"sharedWorkspace"), c"activateFileViewerSelectingURLs:", macui.array(urls.view_of()))
+}
+
+/// Deletes the open note and its audio.
+priv fn delete_active_note() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, macui.AppKit } {
+    let id = ui_state().active_note_id
+    if id.is_empty() { return }
+    let aud = audio_snapshot()
+    if (aud.recording || aud.waiting) && aud.active_note_id == id {
+        macui.notify("Still recording")
+        return
+    }
+    if !delete_note(id) {
+        macui.notify("Not deleted")
+        return
+    }
+    edit_ui() { u => u.dirty_title = false; u.dirty_body = false; u.unsaved = false }
+    open_note("")
+    refresh_workspace()
+    macui.notify("Deleted")
+}
+
+pub fn toggle_ask_panel() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, macui.AppKit, RecorSys } {
+    show_workspace()
+    edit_ui() { u => u.ask_open = !u.ask_open }
+    refresh_workspace()
+    let wc = macui.global(c"rcMainWin")
+    if ui_state().ask_open && wc != 0 {
+        macui.call1(macui.msg(wc, c"window"), c"makeFirstResponder:", macui.prop(wc, c"rcAskInput"))
+    }
+}
+
+pub fn set_language(lang: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, macui.AppKit } {
+    let s = load_settings()
+    s.language = lang.clone()
+    s.model_pack = pack_for_language(lang)
+    if !save_settings(s) {
+        macui.notify("Not saved")
+        return
+    }
+    refresh_workspace()
+    let next = if audio_snapshot().recording { " (next recording)" } else { "" }
+    macui.notify(if lang == "auto" { "Language: Auto$next" } else { "Language: ${language_name(lang)}$next" })
+}
+
+@c_fn("rc_ui_refresh")
+pub fn rc_ui_refresh(b: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit } {
+            refresh_workspace()
+        }
+    }
+}
+
+/// Four times a second: saves typing, and moves the timer and waveform while recording.
+@c_fn("rc_timer_tick")
+pub fn rc_timer_tick(b: u64, timer: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit } {
+            let wc = macui.global(c"rcMainWin")
+            if wc == 0 { return }
+            let st = ui_state()
+            if st.dirty_title || st.dirty_body {
+                let ok = flush_editor_to_disk()
+                if ok && st.unsaved { refresh_workspace() } else if ok && st.dirty_title { rebuild_sidebar(wc, st.active_note_id) }
+            }
+            let aud = audio_snapshot()
+            if !aud.recording { return }
+            // NSWindowOcclusionStateVisible
+            let in_view = macui.msg(macui.msg(wc, c"window"), c"occlusionState") & 2 != 0
+            if in_view || live_pill_open() { watch_live_text(1000) }
+            macui.set_text(macui.prop(wc, c"rcTimerLbl"), format_mmss(aud.seconds()))
+            macui.redraw(macui.prop(wc, c"rcWave"))
+            refresh_live_pill()
+        }
+    }
+}
+
+@c_fn("rc_win_action")
+pub fn rc_win_action(this: u64, cmd: u64, sender: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys, tinyasr.Blas } {
+            if cmd == macui.sel(c"actNewNote:") {
+                let _ = create_new_note("")
+                refresh_workspace()
+                macui.notify("New Note")
+            } else if cmd == macui.sel(c"actSelectNote:") {
+                let idx = macui.msg(sender, c"tag")
+                let ids = ui_state().note_ids
+                if flush_editor_to_disk() && idx < ids.len() {
+                    open_note(ids[idx])
+                    refresh_workspace()
+                }
+            } else if cmd == macui.sel(c"actToggleRecord:") {
+                toggle_record_action(true)
+            } else if cmd == macui.sel(c"actEnhance:") {
+                enhance_active_note()
+            } else if cmd == macui.sel(c"actToggleAsk:") {
+                toggle_ask_panel()
+            } else if cmd == macui.sel(c"actAskSubmit:") {
+                ask_from_window(macui.text_of(macui.msg(macui.prop(this, c"rcAskInput"), c"stringValue")))
+            } else if cmd == macui.sel(c"actShowAudio:") {
+                show_audio_files()
+            } else if cmd == macui.sel(c"actCopyNote:") {
+                copy_active_note()
+            } else if cmd == macui.sel(c"actCycleTemplate:") {
+                if !flush_editor_to_disk() { return }
+                let note = ensure_active_note()
+                let all = all_templates()
+                let next_i: u64 = 0
+                for i in 0u64..all.len() {
+                    if all[i].id == note.template { next_i = (i + 1) % all.len(); break }
+                }
+                let _ = update_note(note.id, now_iso()) { n => n.template = all[next_i].id.clone() }
+                refresh_workspace()
+                macui.notify("Template: ${all[next_i].name}")
+            } else if cmd == macui.sel(c"actToggleLang:") {
+                let now = load_settings().language
+                let all = offered_languages(6)
+                let next: u64 = 0
+                for i in 0u64..all.len() { if all[i] == now { next = (i + 1) % all.len() } }
+                set_language(all[next])
+            } else if cmd == macui.sel(c"actOpenPalette:") {
+                open_palette()
+            } else if cmd == macui.sel(c"actOpenPrefs:") {
+                show_prefs(0)
+            } else if cmd == macui.sel(c"actDeleteNote:") {
+                delete_active_note()
+            } else if cmd == macui.sel(c"windowDidResize:") {
+                rebuild_sidebar(this, ui_state().active_note_id)
+            } else if cmd == macui.sel(c"windowWillClose:") {
+                let _ = flush_editor_to_disk()
+            }
+        }
+    }
+}
+
+@c_fn("rc_win_text")
+pub fn rc_win_text(this: u64, cmd: u64, note_obj: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit } {
+            let sender = macui.msg(note_obj, c"object")
+            if sender == macui.prop(this, c"rcSearch") {
+                let q = macui.text_of(macui.msg(sender, c"stringValue"))
+                edit_ui() { u => u.search_query = q.clone() }
+                rebuild_sidebar(this, ui_state().active_note_id)
+            } else {
+                // saved by the timer, a moment later
+                let title = sender == macui.prop(this, c"rcTitleField")
+                let body = sender == macui.prop(this, c"rcTextView")
+                edit_ui() { u =>
+                    if title { u.dirty_title = true }
+                    if body { u.dirty_body = true }
+                }
+            }
+        }
+    }
+}
+
+/// A window passes these on to its delegate, `RecorWindow`.
+priv fn drag_methods(class: u64) needs { macui.AppKit, RecorSys } {
+    let d = RecorSys.drag_cb().raw()
+    macui.method(class, c"draggingEntered:", c"Q@:@", d)
+    macui.method(class, c"draggingUpdated:", c"Q@:@", d)
+    macui.method(class, c"draggingExited:", macui.VOID_OBJ, d)
+    macui.method(class, c"prepareForDragOperation:", c"B@:@", d)
+    macui.method(class, c"performDragOperation:", c"B@:@", d)
+    macui.method(class, c"concludeDragOperation:", macui.VOID_OBJ, d)
+    macui.method(class, c"draggingEnded:", macui.VOID_OBJ, d)
+}
+
+pub fn install_window_classes() needs { macui.AppKit, RecorSys } {
+    let wv = macui.class_begin(c"RecorWaveView", c"NSView")
+    if wv != 0 {
+        macui.method(wv, c"drawRect:", macui.DRAW, RecorSys.wave_draw_cb().raw())
+        macui.AppKit.register_class(wv)
+    }
+    let sg = macui.class_begin(c"RecorSegment", c"NSControl")
+    if sg != 0 {
+        macui.method(sg, c"drawRect:", macui.DRAW, RecorSys.seg_draw_cb().raw())
+        macui.method(sg, c"mouseDown:", macui.VOID_OBJ, RecorSys.seg_mouse_cb().raw())
+        macui.AppKit.register_class(sg)
+    }
+    let wc = macui.class_begin(c"RecorWindow", c"NSWindowController")
+    if wc != 0 {
+        let a = RecorSys.win_action_cb().raw()
+        let t = RecorSys.win_text_cb().raw()
+        macui.method(wc, c"actNewNote:", macui.VOID_OBJ, a)
+        macui.method(wc, c"actSelectNote:", macui.VOID_OBJ, a)
+        macui.method(wc, c"actToggleRecord:", macui.VOID_OBJ, a)
+        macui.method(wc, c"actEnhance:", macui.VOID_OBJ, a)
+        macui.method(wc, c"actToggleAsk:", macui.VOID_OBJ, a)
+        macui.method(wc, c"actAskSubmit:", macui.VOID_OBJ, a)
+        macui.method(wc, c"actCopyNote:", macui.VOID_OBJ, a)
+        macui.method(wc, c"actShowAudio:", macui.VOID_OBJ, a)
+        macui.method(wc, c"actCycleTemplate:", macui.VOID_OBJ, a)
+        macui.method(wc, c"actToggleLang:", macui.VOID_OBJ, a)
+        macui.method(wc, c"actOpenPalette:", macui.VOID_OBJ, a)
+        macui.method(wc, c"actOpenPrefs:", macui.VOID_OBJ, a)
+        macui.method(wc, c"actDeleteNote:", macui.VOID_OBJ, a)
+        macui.method(wc, c"windowWillClose:", macui.VOID_OBJ, a)
+        macui.method(wc, c"windowDidResize:", macui.VOID_OBJ, a)
+        macui.method(wc, c"controlTextDidChange:", macui.VOID_OBJ, t)
+        macui.method(wc, c"textDidChange:", macui.VOID_OBJ, t)
+        drag_methods(wc)
+        macui.AppKit.register_class(wc)
+    }
+    let ed = macui.class_begin(c"RecorEditor", c"NSTextView")
+    if ed != 0 {
+        drag_methods(ed)
+        macui.AppKit.register_class(ed)
+    }
+}

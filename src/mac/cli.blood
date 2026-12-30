@@ -1,0 +1,829 @@
+namespace recor
+
+// The command line. Commands that concern the running app (`status`, `record`, `open`, `prompt`) go to it
+// over its socket and are answered on its main thread, after they happened. The others work on the files
+// in ~/.config/recor and run in the command's own process, so they don't need the app and never hold it up.
+
+@derive(std.Json)
+pub struct CliReq {
+    pub cmd: str = ""
+    pub sub: str = ""
+    pub arg1: str = ""
+    pub arg2: str = ""
+    pub lang: str = ""
+    pub template: str = ""
+    pub title: str = ""
+    pub beam: u32 = 4
+    pub json_out: bool = false
+    pub no_wait: bool = false
+}
+
+@derive(std.Json)
+priv struct TranscribeReply {
+    pub ok: bool = true
+    pub language: str = ""
+    pub languages: Vec<str> = []       // the ones it chose from, per segment
+    pub audio_seconds: f64 = 0.0
+    pub load_ms: f64 = 0.0
+    pub decode_ms: f64 = 0.0
+    pub rtf: f64 = 0.0
+    pub text: str = ""
+    pub segments: Vec<tinyasr.SegmentResult> = []
+}
+
+@derive(std.Json)
+priv struct ErrorReply {
+    pub ok: bool = false
+    pub error: str = ""
+}
+
+@derive(std.Json)
+priv struct NoteSummary {
+    pub id: str = ""
+    pub title: str = ""
+    pub created_at: str = ""
+    pub duration_sec: u32 = 0
+    pub language: str = ""
+    pub template: str = ""
+    pub segments: u64 = 0
+}
+
+@derive(std.Json)
+priv struct NotesListReply {
+    pub ok: bool = true
+    pub notes: Vec<NoteSummary> = []
+}
+
+@derive(std.Json)
+priv struct AudioReply {
+    pub ok: bool = true
+    pub id: str = ""
+    pub files: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct ExportReply {
+    pub ok: bool = true
+    pub id: str = ""
+    pub markdown: str = ""
+}
+
+@derive(std.Json)
+priv struct AskReply {
+    pub ok: bool = true
+    pub question: str = ""
+    pub answer: str = ""
+}
+
+@derive(std.Json)
+priv struct ModelStatusItem {
+    pub id: str = ""
+    pub languages: str = ""
+    pub size_mb: u32 = 0
+    pub installed: bool = false
+    pub path: str = ""
+}
+
+@derive(std.Json)
+priv struct ModelsListReply {
+    pub ok: bool = true
+    pub models: Vec<ModelStatusItem> = []
+}
+
+@derive(std.Json)
+priv struct SelfShotReply {
+    pub ok: bool = true
+    pub files: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct StatusReply {
+    pub ok: bool = true
+    pub app_running: bool = false
+    pub recording: bool = false
+    pub waiting_for_permission: bool = false
+    pub recording_id: str = ""
+    pub note_id: str = ""
+    pub elapsed_sec: u32 = 0
+    pub microphone: str = "off"
+    pub system_audio: str = "off"
+    pub microphone_permission: str = ""     // allowed, denied, "not asked"
+    pub system_audio_permission: str = ""   // allowed, "not allowed"
+    pub language: str = "auto"
+    pub live_text: str = ""
+    pub finishing: Vec<str> = []       // recordings still being transcribed
+    pub kept_recordings: Vec<Recording> = [] // audio without a transcript yet
+    pub mic_used_by: Vec<str> = []
+    pub meeting_detected: bool = false
+    pub meeting_app: str = ""
+    pub meeting_title: str = ""
+    pub last_error: str = ""
+    pub writing: Vec<str> = []         // recordings whose audio isn't all on disk yet
+    pub notes_count: u64 = 0
+}
+
+@derive(std.Json)
+priv struct ActionReply {
+    pub ok: bool = true
+    pub action: str = ""
+    pub note_id: str = ""
+    pub detail: str = ""
+}
+
+@derive(std.Json)
+pub struct RecordReply {
+    pub ok: bool = true
+    pub action: str = ""
+    pub note_id: str = ""
+    pub recording_id: str = ""
+    pub microphone: str = ""
+    pub system_audio: str = ""
+    pub warning: str = ""
+}
+
+/// Runs a request on the main thread, where the user interface and recordings are handled. The block's
+/// context is a dictionary that also takes the answer.
+@c_fn("rc_ipc_main_cmd")
+pub fn rc_ipc_main_cmd(b: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys } {
+            let box = macui.captured(b)
+            let raw = macui.text_of(macui.msg1(box, c"objectForKey:", macui.lit(c"request")))
+            let req = std.json.decode<CliReq>(raw) catch { std.json.Bad { .. } => CliReq {} }
+            let (code, body) = app_request(req)
+            macui.put(box, macui.lit(c"code"), macui.boxed_int(code.to_u64()))
+            macui.put(box, macui.lit(c"answer"), macui.ns(body))
+        }
+    }
+}
+
+priv fn status_now() -> StatusReply needs { std.sys.Env, std.sys.Fs, macui.AppKit, RecorSys } {
+    watch_live_text(3000)
+    let aud = audio_snapshot()
+    let det = detect_snapshot()
+    let running = macui.global(c"rcApp") != 0
+    let call = current_call()
+    let waiting: Vec<str> = []
+    for j in aud.jobs { if !aud.recording || j != aud.recording_id { waiting.push(j.clone()) } }
+    let kept: Vec<Recording> = []
+    for r in list_recordings(recor_home()) {
+        if !aud.jobs.contains(r.id) { kept.push(r.clone()) }
+    }
+    StatusReply {
+        app_running: running,
+        recording: aud.recording,
+        waiting_for_permission: aud.waiting,
+        recording_id: aud.recording_id.clone(),
+        note_id: aud.active_note_id.clone(),
+        elapsed_sec: aud.seconds(),
+        microphone: aud.mic_state.clone(),
+        system_audio: aud.sys_state.clone(),
+        // macOS answers for the app; asked from a terminal it would describe the terminal
+        microphone_permission: if !running { "" } else { mic_permission_word() },
+        system_audio_permission: if !running { "" } else if RecorSys.can_capture_screen() { "allowed" } else { "not allowed" },
+        language: if aud.recording { aud.language.clone() } else { load_settings().language },
+        live_text: aud.speaking().1,
+        finishing: waiting,
+        kept_recordings: kept,
+        mic_used_by: mic_users(),
+        meeting_detected: call.is_some() || det.manual_prompt,
+        meeting_app: if call is .Some(c) { c.0.clone() } else { "" },
+        meeting_title: if call is .Some(c) { c.1.clone() } else { det.meeting_title.clone() },
+        last_error: aud.last_error.clone(),
+        writing: aud.writing.clone(),
+        notes_count: list_notes().len(),
+    }
+}
+
+priv fn status_text(st: StatusReply, as_json: bool) -> str {
+    if as_json { return pretty_json(st) }
+    let out = if !st.app_running { "Recor isn't running" }
+        else if st.recording { "Recording ${format_mmss(st.elapsed_sec)} into ${st.note_id} (microphone ${st.microphone}, system audio ${st.system_audio})" }
+        else if st.waiting_for_permission { "Waiting for the microphone permission" }
+        else if !st.finishing.is_empty() { "Finishing a transcript" }
+        else { "Idle" }
+    out.push(" · language ${st.language} · ${st.notes_count} notes")
+    if st.meeting_detected { out.push(" · call: ${st.meeting_title}") }
+    if st.app_running && st.microphone_permission != "allowed" { out.push(" · microphone permission: ${st.microphone_permission}") }
+    if st.app_running && st.system_audio_permission != "allowed" { out.push(" · system audio permission: ${st.system_audio_permission}") }
+    if !st.kept_recordings.is_empty() { out.push(" · ${st.kept_recordings.len()} recording(s) without a transcript") }
+    if !st.last_error.is_empty() { out.push("\n${st.last_error}") }
+    "$out\n"
+}
+
+/// A request for the running app, on its main thread.
+priv fn app_request(req: CliReq) -> (u8, str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, macui.AppKit, RecorSys } {
+    if req.cmd == "status" { return (0, status_text(status_now(), req.json_out)) }
+    if req.cmd == "refresh" {
+        refresh_workspace()
+        recover_recordings()
+        return (0, "")
+    }
+    if req.cmd == "record" && req.sub == "start" {
+        let cur = audio_snapshot()
+        if cur.recording { return err_out("already recording into ${cur.active_note_id}", req.json_out) }
+        if cur.waiting { return err_out("still waiting for the microphone permission", req.json_out) }
+        let id = record_new_note(req.arg1, req.lang)
+        let aud = audio_snapshot()
+        if id.is_empty() { return err_out(aud.last_error, req.json_out) }
+        return (0, pretty_json(record_reply("record.start", aud)))
+    }
+    if req.cmd == "record" && req.sub == "stop" {
+        let cur = audio_snapshot()
+        if !cur.recording { return err_out("not recording", req.json_out) }
+        stop_recording()
+        refresh_workspace()
+        return (0, pretty_json(record_reply("record.stop", cur)))
+    }
+    if req.cmd == "open" {
+        if !req.arg1.is_empty() {
+            if load_note(req.arg1) is .None { return err_out("note '${req.arg1}' not found", req.json_out) }
+            if !flush_editor_to_disk() { return err_out("the open note has changes that can't be saved to disk", req.json_out) }
+            open_note(req.arg1)
+        }
+        show_workspace()
+        return done(ActionReply { action: "open", note_id: ui_state().active_note_id, detail: "Opened Recor" }, req.json_out)
+    }
+    if req.cmd == "prompt" && req.sub == "show" {
+        if audio_snapshot().recording { return err_out("already recording", req.json_out) }
+        let title = if req.arg1.is_empty() { "Meeting" } else { req.arg1.clone() }
+        edit_detect() { d => d.meeting_title = title.clone(); d.manual_prompt = true }
+        show_meeting_prompt_pill(title)
+        return done(ActionReply { action: "prompt.show", detail: "Showing the prompt" }, req.json_out)
+    }
+    if req.cmd == "prompt" && req.sub == "dismiss" {
+        dismiss_meeting_prompt()
+        return done(ActionReply { action: "prompt.dismiss", detail: "Prompt dismissed" }, req.json_out)
+    }
+    err_out("unknown command", req.json_out)
+}
+
+priv fn done(r: ActionReply, as_json: bool) -> (u8, str) {
+    (0, if as_json { pretty_json(r) } else { "${r.detail}\n" })
+}
+
+priv fn record_reply(action: str, aud: AudioRingState) -> RecordReply {
+    RecordReply {
+        action: action.clone(), note_id: aud.active_note_id.clone(), recording_id: aud.recording_id.clone(),
+        microphone: aud.mic_state.clone(), system_audio: aud.sys_state.clone(), warning: aud.last_error.clone(),
+    }
+}
+
+// ---- The command's side ----
+
+priv fn ask_app(req: CliReq) -> Option<(u8, str)> needs { std.sys.Env, std.sys.Unix, std.sys.Net, macui.AppKit } {
+    let .Some(res) = ipc_try_call(std.json.encode(req)) else { return .None }
+    if res.0 != NO_ANSWER { return .Some(res) }
+    .Some((NO_ANSWER, err_out("Recor is running but doesn't answer. `recor status` says what it is doing when it does.", req.json_out).1))
+}
+
+priv fn app_status() -> Option<StatusReply> needs { std.sys.Env, std.sys.Unix, std.sys.Net, macui.AppKit } {
+    let .Some(res) = ask_app(CliReq { cmd: "status", json_out: true }) else { return .None }
+    let st = std.json.decode<StatusReply>(res.1) catch { std.json.Bad { .. } => return .None }
+    .Some(st)
+}
+
+/// The Recor.app this command belongs to, or "".
+pub fn own_bundle() -> str needs { macui.AppKit } {
+    let exe = macui.msg(macui.msg(macui.cls(c"NSBundle"), c"mainBundle"), c"executablePath")
+    let real = macui.text_of(macui.msg(exe, c"stringByResolvingSymlinksInPath"))
+    if real.ends_with(".app/Contents/MacOS/recor") { real[0..real.len() - 21].clone() } else { "" }
+}
+
+/// Opens Recor.app the way Finder does. Started by a terminal it would run on the terminal's permissions
+/// instead of its own.
+pub fn open_bundle() -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Process, macui.AppKit } {
+    let app = own_bundle()
+    if app.is_empty() || !(std.sys.Env.var("RECOR_HOME") ?? "").is_empty() { return false }
+    let cmd = std.sys.command("/usr/bin/open")
+    cmd.args.push(app)
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return false
+        std.sys.Nonzero { .. } => return false
+    }
+    for _ in 0u64..100 {
+        if app_status() is .Some(_) { return true }
+        nap(100)
+    }
+    false
+}
+
+/// Sends a request to the app, opening it first when it isn't running.
+priv fn with_app(req: CliReq) -> (u8, str) needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Process, macui.AppKit } {
+    if ask_app(req) is .Some(res) { return res }
+    if !own_bundle().is_empty() && open_bundle() {
+        if ask_app(req) is .Some(res) { return res }
+    }
+    err_out("Recor isn't running and couldn't be opened", req.json_out)
+}
+
+priv fn cli_record_start(req: CliReq) -> (u8, str) needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Process, macui.AppKit } {
+    let (code, body) = with_app(req)
+    if code != 0 { return (code, body) }
+    let rep = std.json.decode<RecordReply>(body) catch { std.json.Bad { .. } => return (code, body) }
+    // Answer with what is really being recorded: wait for the permission dialog and for both sources.
+    let start = std.perf.now_ns()
+    loop {
+        let .Some(st) = app_status() else { return err_out("Recor stopped", req.json_out) }
+        let waited = (std.perf.now_ns() - start) / 1000000000
+        // the permission dialog comes before there is a recording
+        if rep.recording_id.is_empty() && st.recording && st.note_id == rep.note_id { rep.recording_id = st.recording_id.clone() }
+        if st.waiting_for_permission {
+            if waited > 60 { return err_out("nobody answered the microphone permission dialog", req.json_out) }
+        } else if !st.recording {
+            return err_out(if st.last_error.is_empty() { "the recording was stopped before any sound came in" } else { st.last_error }, req.json_out)
+        } else if st.recording_id != rep.recording_id {
+            return err_out("this recording was stopped and another one started (${st.recording_id})", req.json_out)
+        } else if (st.microphone == "on" || st.system_audio == "on") && ((st.microphone != "starting" && st.system_audio != "starting") || waited > 5) {
+            rep.microphone = st.microphone.clone()
+            rep.system_audio = st.system_audio.clone()
+            rep.warning = st.last_error.clone()
+            if st.microphone == "denied" { rep.warning = "No microphone permission: your own voice isn't recorded" }
+            if st.system_audio == "denied" { rep.warning = "No Screen & System Audio Recording permission: the other side isn't recorded" }
+            break
+        }
+        nap(150)
+    }
+    if req.json_out { return (0, pretty_json(rep)) }
+    let warn = if rep.warning.is_empty() { "" } else { "${rep.warning}\n" }
+    (0, "Recording into ${rep.note_id} (microphone ${rep.microphone}, system audio ${rep.system_audio})\n$warn")
+}
+
+priv fn cli_record_stop(req: CliReq) -> (u8, str) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, macui.AppKit } {
+    let .Some(res) = ask_app(req) else { return err_out("Recor isn't running", req.json_out) }
+    if res.0 != 0 { return res }
+    let rep = std.json.decode<RecordReply>(res.1) catch { std.json.Bad { .. } => return res }
+    if req.no_wait {
+        if req.json_out { return res }
+        return (0, "Stopped. The transcript goes into ${rep.note_id}\n")
+    }
+    let stopped = std.perf.now_ns()
+    let why = ""
+    loop {
+        let .Some(st) = app_status() else { return err_out("Recor stopped before the transcript was done. It continues at the next launch.", req.json_out) }
+        if !st.finishing.contains(rep.recording_id) { why = st.last_error.clone(); break }
+        if st.writing.contains(rep.recording_id) && std.perf.now_ns() > stopped + 10000000000 {
+            return err_out(if st.last_error.is_empty() { "the end of the recording isn't on disk yet" } else { st.last_error }, req.json_out)
+        }
+        nap(200)
+    }
+    if load_recording(recor_home(), rep.recording_id) is .Some(r) { return err_out("${r.error} (${recording_dir(recor_home(), r.id)})", req.json_out) }
+    let .Some(note) = load_note(rep.note_id) else { return err_out("the note is gone", req.json_out) }
+    if note.transcript.is_empty() { return err_out("no speech heard", req.json_out) }
+    warn_not_enhanced(note, why)
+    (0, if req.json_out { pretty_json(note) } else { note_to_markdown(note) })
+}
+
+/// The transcript is there, so the command succeeded; that the AI model didn't do its part goes to stderr,
+/// where it doesn't get in the way of the note.
+priv fn warn_not_enhanced(note: MeetingNote, why: str) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let s = load_settings()
+    if !note.enhanced_notes.is_empty() || !s.auto_enhance_on_stop || resolve_api_endpoint(s).0.is_empty() { return }
+    std.sys.Stdio.eprintln("recor: no enhanced notes. ${if why.is_empty() { "Try `recor enhance ${note.id}`." } else { why }}")
+}
+
+/// Makes a note of an audio file. The running app transcribes it; without one, this process does.
+priv fn cli_import(req: CliReq) -> (u8, str) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Process, macui.AppKit, RecorSys, tinyasr.Blas } {
+    if req.arg1.is_empty() { return err_out("usage: recor import <audio file> [--title \"<title>\"] [--lang auto|en|nl|…] [--no-wait]", req.json_out) }
+    if !req.arg2.is_empty() { return err_out("one file at a time (for a title use --title)", req.json_out) }
+    let home = recor_home()
+    clear_cut_off_imports(home)
+    if !req.lang.is_empty() && req.lang != "auto" && !installed_languages(home).contains(req.lang) {
+        return err_out("no installed speech model for '${req.lang}' (see `recor models list`)", req.json_out)
+    }
+    let got = import_audio(new_recording_id(), ImportReq { path: req.arg1.clone(), title: req.title.clone(), lang: req.lang.clone() }) catch { NotImported { why } => return err_out(why, req.json_out) }
+    let running = ask_app(CliReq { cmd: "refresh" }) is .Some(_)
+    if req.no_wait {
+        // the app takes it from here, at its launch if it isn't running
+        if !running { let _ = open_bundle() }
+        return done(ActionReply { action: "import", note_id: got.note_id.clone(), detail: "The transcript goes into ${got.note_id}" }, req.json_out)
+    }
+    let why = ""
+    if running {
+        while load_recording(home, got.recording_id) is .Some(r) {
+            if r.state != "stopped" { break }
+            if app_status() is .None { return err_out("Recor stopped before the transcript was done. It continues at the next launch.", req.json_out) }
+            nap(200)
+        }
+        // an AI model writes the enhanced notes after that
+        while load_recording(home, got.recording_id) is .None && app_status() is .Some(st) {
+            if !st.finishing.contains(got.recording_id) { why = st.last_error.clone(); break }
+            nap(200)
+        }
+    } else {
+        let _ = finish_recording(got.recording_id)
+        why = audio_snapshot().last_error.clone()
+    }
+    if load_recording(home, got.recording_id) is .Some(r) { return err_out("${r.error} (${recording_dir(home, r.id)})", req.json_out) }
+    let note = load_note(got.note_id) ?? MeetingNote {}
+    if note.transcript.is_empty() { return err_out("no speech heard in ${file_name(req.arg1)}", req.json_out) }
+    warn_not_enhanced(note, why)
+    (0, if req.json_out { pretty_json(note) } else { note_to_markdown(note) })
+}
+
+/// Runs a command in this process and returns its exit code and output.
+pub fn run_cli(req: CliReq) -> (u8, str) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Process, macui.AppKit, RecorSys, tinyasr.Blas } {
+    if req.cmd == "status" { return ask_app(req) ?? (0, status_text(status_now(), req.json_out)) }
+    if req.cmd == "record" {
+        if req.sub == "start" { return cli_record_start(req) }
+        if req.sub == "stop" { return cli_record_stop(req) }
+        return err_out("usage: recor record start [\"<title>\"] | stop [--no-wait]", req.json_out)
+    }
+    if req.cmd == "prompt" && req.sub != "show" && req.sub != "dismiss" {
+        return err_out("usage: recor prompt show [\"<title>\"] | dismiss", req.json_out)
+    }
+    if req.cmd == "open" || req.cmd == "prompt" { return with_app(req) }
+    if req.cmd == "import" { return cli_import(req) }
+    let (code, body) = execute_cli_req(req)
+    let changed = (req.cmd == "notes" && req.sub == "new") || req.cmd == "enhance" || (req.cmd == "models" && req.sub == "download")
+    if code == 0 && changed { let _ = ask_app(CliReq { cmd: "refresh" }) }
+    (code, body)
+}
+
+pub fn pretty_json<T: std.Json>(v: T) -> str {
+    let flat = std.json.encode(v)
+    let nice = std.json.format_pretty(flat) catch { std.json.Bad { .. } => flat.clone() }
+    "$nice\n"
+}
+
+pub fn err_out(msg: str, as_json: bool) -> (u8, str) {
+    if as_json { (1, pretty_json(ErrorReply { error: msg.clone() })) } else { (1, "recor: $msg\n") }
+}
+
+/// Renders one or more windows centered on a dark obsidian showcase canvas -> PNG file.
+priv fn render_scene_png(windows: [u64], out_path: str, scale: f64) -> str needs { macui.AppKit } {
+    let w = 1320.0
+    let h = 880.0
+    let size = macui.pt(w, h)
+    let rep = macui.bitmap(macui.px(w, scale), macui.px(h, scale), size)
+    macui.draw_into(rep, true)
+
+    // Subtle obsidian studio backdrop gradient (matches Lancet's showcase mood).
+    let bg = macui.gradient([
+        macui.rgb(0.055, 0.058, 0.072, 1.0),
+        macui.rgb(0.095, 0.088, 0.115, 1.0),
+        macui.rgb(0.062, 0.064, 0.078, 1.0),
+    ])
+    macui.gradient_in(bg, macui.rect(0.0, 0.0, w, h), -35.0)
+
+    for i in 0u64..windows.len() {
+        let win = windows[i]
+        if win == 0 { continue }
+        let f = macui.rect_of(win, c"frame")
+        let dst = macui.rect(
+            std.f64.floor((w - f.w) * 0.5),
+            std.f64.floor((h - f.h) * 0.5),
+            f.w, f.h,
+        )
+        macui.draw_window_to_context(win, dst, 13.0, scale, true)
+    }
+    macui.restore_state()
+
+    let empty = macui.dict()
+    let data = macui.msg2(rep, c"representationUsingType:properties:", 4, empty)
+    if data != 0 {
+        let _ = macui.msg2(data, c"writeToFile:atomically:", macui.ns(out_path), 1)
+        return out_path.clone()
+    }
+    ""
+}
+
+pub fn run_self_shot(dir: str, as_json: bool) -> (u8, str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, macui.AppKit, RecorSys } {
+    if (std.sys.Env.var("RECOR_HOME") ?? "").is_empty() {
+        return err_out("set RECOR_HOME to an empty folder first: screenshots use made-up notes", as_json)
+    }
+    write_demo_notes()
+    let out_dir = if dir.is_empty() { "/tmp/recor-shots" } else { dir.clone() }
+    macui.make_dirs(out_dir)
+    install_all_classes()
+    macui.call1(macui.app(), c"setActivationPolicy:", 1)
+
+    let scale = 2.0
+    let files: Vec<str> = []
+
+    // 1. Main Workspace (Notes view)
+    show_workspace()
+    edit_ui() { u => u.active_tab = 0; u.ask_open = false }
+    refresh_workspace()
+    macui.pump(0.25)
+    let mw = main_window()
+    files.push(render_scene_png([mw], std.path.join(out_dir, "01-recor-notes.png"), scale))
+
+    // 2. Enhanced Summary view + Ask Recor card open
+    edit_ui() { u =>
+        u.active_tab = 1
+        u.ask_open = true
+        u.ask_answer = "Said in your meetings:\n• [Q1 Product & Pricing Sync · 00:22] Me: \"Great, let's lock the fourteen percent margin floor and aim for same-day turnaround on enterprise quotes.\""
+    }
+    refresh_workspace()
+    macui.pump(0.25)
+    files.push(render_scene_png([mw], std.path.join(out_dir, "02-recor-enhanced-ask.png"), scale))
+
+    // 3. Live Transcript view + ⌘K Palette overlay
+    edit_ui() { u => u.active_tab = 2; u.ask_open = false }
+    refresh_workspace()
+    open_palette()
+    macui.pump(0.25)
+    let pal = palette_window()
+    files.push(render_scene_png([mw, pal], std.path.join(out_dir, "03-recor-transcript-palette.png"), scale))
+    if pal != 0 { macui.hide(pal) }
+    macui.hide(mw)
+
+    // 4. Settings -> TinyASR Models tab
+    show_prefs(1)
+    macui.pump(0.25)
+    let pw = prefs_window()
+    files.push(render_scene_png([pw], std.path.join(out_dir, "04-recor-prefs-tinyasr.png"), scale))
+    macui.hide(pw)
+
+    // 5. Menu-bar Pills: Meeting Detected Prompt + Compact Recording Pill + Hover Live Transcript
+    show_meeting_prompt_pill("Google Meet")
+    macui.pump(0.15)
+    let pr_v = macui.msg(meeting_prompt_window(), c"contentView")
+    let prb = macui.bounds(pr_v)
+    let prrep = macui.bitmap(macui.px(prb.w, scale), macui.px(prb.h, scale), macui.pt(prb.w, prb.h))
+    let _ = macui.AppKit.r1m1(pr_v, macui.sel(c"cacheDisplayInRect:toBitmapImageRep:"), prb, prrep)
+    hide_meeting_prompt_pill()
+
+    edit_audio() { st =>
+        st.recording = true
+        st.elapsed_sec = 42
+        st.language = "auto"
+        st.partials = ["Great, let's lock the fourteen percent margin floor and aim for same-day turnaround on enterprise quotes.", ""]
+        st.waveform = [
+            0.18f32, 0.25f32, 0.42f32, 0.66f32, 0.51f32, 0.38f32, 0.72f32, 0.48f32,
+            0.30f32, 0.55f32, 0.62f32, 0.44f32, 0.31f32, 0.58f32,
+            0.28f32, 0.54f32, 0.86f32, 0.62f32, 0.94f32, 0.74f32, 0.48f32, 0.82f32, 0.58f32, 0.32f32,
+        ]
+    }
+    show_live_pill(false)
+    macui.pump(0.15)
+    let lp_compact_v = macui.msg(live_pill_window(), c"contentView")
+    let cb = macui.bounds(lp_compact_v)
+    let crep = macui.bitmap(macui.px(cb.w, scale), macui.px(cb.h, scale), macui.pt(cb.w, cb.h))
+    let _ = macui.AppKit.r1m1(lp_compact_v, macui.sel(c"cacheDisplayInRect:toBitmapImageRep:"), cb, crep)
+
+    show_live_pill(true)
+    macui.pump(0.15)
+    let lp_exp_v = macui.msg(live_pill_window(), c"contentView")
+    let eb = macui.bounds(lp_exp_v)
+    let erep = macui.bitmap(macui.px(eb.w, scale), macui.px(eb.h, scale), macui.pt(eb.w, eb.h))
+    let _ = macui.AppKit.r1m1(lp_exp_v, macui.sel(c"cacheDisplayInRect:toBitmapImageRep:"), eb, erep)
+
+    // Render all 3 pill states cleanly on obsidian showcase canvas
+    let pw_c = 760.0
+    let ph_c = 456.0
+    let out_rep = macui.bitmap(macui.px(pw_c, scale), macui.px(ph_c, scale), macui.pt(pw_c, ph_c))
+    macui.draw_into(out_rep, true)
+    let pbg = macui.gradient([
+        macui.rgb(0.055, 0.058, 0.072, 1.0),
+        macui.rgb(0.095, 0.088, 0.115, 1.0),
+        macui.rgb(0.062, 0.064, 0.078, 1.0),
+    ])
+    macui.gradient_in(pbg, macui.rect(0.0, 0.0, pw_c, ph_c), -35.0)
+    let lbl_attr = macui.attrs_para(macui.font(11.0, macui.MEDIUM), macui.col_muted(), 1, 0)
+
+    // State 1: Meeting Detected Prompt Pill (below menu bar)
+    macui.draw_text_in(macui.lit(c"1. Meeting detected (auto prompt below menu-bar icon)"), macui.rect(0.0, 398.0, pw_c, 18.0), lbl_attr)
+    let prr = macui.rect(std.f64.floor((pw_c - prb.w) * 0.5), 350.0, prb.w, prb.h)
+    macui.save_state()
+    macui.shadow(0.45, 22.0, -8.0)
+    macui.fill_round(prr, prb.h * 0.5, macui.rgb(0.108, 0.108, 0.124, 1.0))
+    macui.restore_state()
+    macui.save_state()
+    macui.clip_to(macui.round_rect(prr, prb.h * 0.5))
+    macui.call_rect(prrep, c"drawInRect:", prr)
+    macui.restore_state()
+
+    // State 2: Compact Recording Pill (draggable anywhere)
+    macui.draw_text_in(macui.lit(c"2. Recording (compact draggable pill below menu bar)"), macui.rect(0.0, 294.0, pw_c, 18.0), lbl_attr)
+    let cr = macui.rect(std.f64.floor((pw_c - cb.w) * 0.5), 250.0, cb.w, cb.h)
+    macui.save_state()
+    macui.shadow(0.45, 22.0, -8.0)
+    macui.fill_round(cr, cb.h * 0.5, macui.rgb(0.108, 0.108, 0.124, 1.0))
+    macui.restore_state()
+    macui.save_state()
+    macui.clip_to(macui.round_rect(cr, cb.h * 0.5))
+    macui.call_rect(crep, c"drawInRect:", cr)
+    macui.restore_state()
+
+    // State 3: Hover-Expanded Live Transcript Pill
+    macui.draw_text_in(macui.lit(c"3. On hover (live TinyASR transcript + Stop)"), macui.rect(0.0, 194.0, pw_c, 18.0), lbl_attr)
+    let er = macui.rect(std.f64.floor((pw_c - eb.w) * 0.5), 70.0, eb.w, eb.h)
+    macui.save_state()
+    macui.shadow(0.50, 26.0, -10.0)
+    macui.fill_round(er, 13.0, macui.rgb(0.108, 0.108, 0.124, 1.0))
+    macui.restore_state()
+    macui.save_state()
+    macui.clip_to(macui.round_rect(er, 13.0))
+    macui.call_rect(erep, c"drawInRect:", er)
+    macui.restore_state()
+    macui.restore_state()
+
+    let pill_path = std.path.join(out_dir, "05-recor-live-pill.png")
+    let pdata = macui.msg2(out_rep, c"representationUsingType:properties:", 4, macui.dict())
+    if pdata != 0 {
+        let _ = macui.msg2(pdata, c"writeToFile:atomically:", macui.ns(pill_path), 1)
+        files.push(pill_path)
+    }
+    hide_live_pill()
+    edit_audio() { st => st.recording = false; st.partials = ["", ""] }
+
+    if as_json { return (0, pretty_json(SelfShotReply { files })) }
+    let out = ""
+    for f in files { out.push("$f\n") }
+    (0, out)
+}
+
+/// `recor transcribe`: the text of a WAV file, without a note.
+priv fn transcribe_file(req: CliReq, path: str, s: Settings) -> (u8, str) needs { std.sys.Env, std.sys.Fs, macui.AppKit, tinyasr.Blas } {
+    let home = recor_home()
+    let lang = if req.lang.is_empty() { s.language.clone() } else { req.lang.clone() }
+    let auto = lang == "auto"
+    let vad = load_vad(home) catch { tinyasr.ModelError { msg } => return err_out(msg, req.json_out) }
+    if auto {
+        let probe = tinyasr.speech_in_wav(vad, path) catch { tinyasr.ModelError { msg } => return err_out(msg, req.json_out) }
+        lang = detect_language(home, probe.speech.view_of(), s) catch { tinyasr.ModelError { msg } => return err_out(msg, req.json_out) }
+    }
+    let langs = languages_for(home, lang, auto, s)
+    let t0 = std.perf.now_ns()
+    let rec = load_recognizer(home, langs.view_of()) catch { tinyasr.ModelError { msg } => return err_out(msg, req.json_out) }
+    let t2 = std.perf.now_ns()
+    let (segs, audio_s) = tinyasr.transcribe_wav(rec, vad, path, 0, req.beam.to_u64()) catch { tinyasr.ModelError { msg } => return err_out(msg, req.json_out) }
+    let t3 = std.perf.now_ns()
+    let load_ms = (t2 - t0).to_f64() / 1000000.0
+    let dec_ms = (t3 - t2).to_f64() / 1000000.0
+    let rtf = if audio_s > 0.0 { (dec_ms / 1000.0) / audio_s } else { 0.0 }
+    let full = ""
+    for i in 0u64..segs.len() {
+        if i > 0 { full.push(" ") }
+        full.push(segs[i].text)
+    }
+    if req.json_out {
+        return (0, pretty_json(TranscribeReply {
+            language: lang, languages: langs, audio_seconds: audio_s,
+            load_ms, decode_ms: dec_ms, rtf, text: full, segments: segs,
+        }))
+    }
+    (0, "$full\n")
+}
+
+priv fn execute_cli_req(req: CliReq) -> (u8, str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, macui.AppKit, RecorSys, tinyasr.Blas } {
+    let home = recor_home()
+    let s = load_settings()
+
+    if req.cmd == "transcribe" {
+        if req.arg1.is_empty() { return err_out("missing audio file", req.json_out) }
+        let tmp = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "recor-${std.perf.now_ns()}.wav")
+        let wav = wav_file(req.arg1, tmp) catch { NotImported { why } => return err_out(why, req.json_out) }
+        let res = transcribe_file(req, wav.path, s)
+        wav.done()
+        return res
+    }
+
+    if req.cmd == "notes" {
+        if req.sub.is_empty() || req.sub == "list" || req.sub == "search" {
+            let all = list_notes()
+            let items: Vec<NoteSummary> = []
+            let plain = ""
+            for n in all {
+                if req.sub == "search" && !note_matches(n, req.arg1) { continue }
+                items.push(NoteSummary {
+                    id: n.id.clone(), title: n.title.clone(), created_at: n.created_at.clone(),
+                    duration_sec: n.duration_sec, language: note_languages(n),
+                    template: n.template.clone(), segments: n.transcript.len(),
+                })
+                plain.push("${n.id}\t${n.title}\t${format_mmss(n.duration_sec)}\t${n.language}\n")
+            }
+            if req.json_out { return (0, pretty_json(NotesListReply { notes: items })) }
+            return (0, plain)
+        }
+        if req.sub == "new" {
+            let n = new_note(req.arg1)
+            if n.id.is_empty() { return err_out("couldn't save the note", req.json_out) }
+            if req.json_out { return (0, pretty_json(n)) }
+            return (0, "${n.id}\n")
+        }
+        if req.sub == "show" || req.sub == "export" {
+            let .Some(n) = load_note(req.arg1) else {
+                return err_out("note '${req.arg1}' not found", req.json_out)
+            }
+            if req.sub == "export" && req.json_out { return (0, pretty_json(ExportReply { id: n.id.clone(), markdown: note_to_markdown(n) })) }
+            if !req.json_out { return (0, note_to_markdown(n)) }
+            return (0, pretty_json(n))
+        }
+        if req.sub == "audio" {
+            let .Some(n) = load_note(req.arg1) else { return err_out("note '${req.arg1}' not found", req.json_out) }
+            let files = note_audio(home, n)
+            if files.is_empty() { return err_out("'${n.title}' has no audio", req.json_out) }
+            if req.json_out { return (0, pretty_json(AudioReply { id: n.id.clone(), files })) }
+            let out = ""
+            for f in files { out.push("$f\n") }
+            return (0, out)
+        }
+        return err_out("unknown notes subcommand '${req.sub}' (use list, show, new, search, export, audio)", req.json_out)
+    }
+
+    if req.cmd == "enhance" {
+        let id = req.arg1.clone()
+        if id.is_empty() {
+            let all = list_notes()
+            if all.is_empty() { return err_out("no notes found", req.json_out) }
+            id = all[0].id.clone()
+        }
+        if load_note(id) is .None { return err_out("note '$id' not found", req.json_out) }
+        if !req.template.is_empty() {
+            if find_template(req.template).id != req.template { return err_out("unknown template '${req.template}'", req.json_out) }
+        }
+        let why = enhance_saved_note(id, s, req.template)
+        if !why.is_empty() { return err_out(why, req.json_out) }
+        let .Some(note) = load_note(id) else { return err_out("the note is gone", req.json_out) }
+        if req.json_out { return (0, pretty_json(note)) }
+        return (0, "${note.enhanced_notes}\n")
+    }
+
+    if req.cmd == "ask" {
+        if req.arg1.is_empty() { return err_out("missing question", req.json_out) }
+        let all = list_notes()
+        let cur = if !req.arg2.is_empty() {
+            // about this note only
+            all = []
+            let .Some(one) = load_note(req.arg2) else { return err_out("note '${req.arg2}' not found", req.json_out) }
+            one
+        } else if !all.is_empty() {
+            all[0].clone()
+        } else {
+            MeetingNote {}
+        }
+        let ans = ask_recor(req.arg1, cur, all.view_of(), s)
+        if req.json_out { return (0, pretty_json(AskReply { question: req.arg1.clone(), answer: ans })) }
+        return (0, "$ans\n")
+    }
+
+    if req.cmd == "models" {
+        if !req.sub.is_empty() && req.sub != "list" && req.sub != "download" { return err_out("unknown models subcommand '${req.sub}' (use list, download)", req.json_out) }
+        let packs = tinyasr.model_catalog()
+        if req.sub == "download" {
+            let why = download_model(home, req.arg1)
+            if !why.is_empty() { return err_out(why, req.json_out) }
+            for pk in packs {
+                if pk.id != req.arg1 { continue }
+                let dest = model_file_path(home, pk.id)
+                if req.json_out { return (0, pretty_json(ModelStatusItem { id: pk.id.clone(), languages: pk.languages.clone(), size_mb: pk.size_mb, installed: true, path: dest })) }
+                return (0, "Downloaded ${pk.id} -> $dest\n")
+            }
+        }
+        let items: Vec<ModelStatusItem> = []
+        let plain = ""
+        for pk in packs {
+            let p = model_file_path(home, pk.id)
+            let inst = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+            items.push(ModelStatusItem { id: pk.id.clone(), languages: pk.languages.clone(), size_mb: pk.size_mb, installed: inst, path: p })
+            let mark = if inst { "installed" } else { "available" }
+            plain.push("${pk.id}\t${pk.size_mb}MB\t$mark\t${pk.languages}\n")
+        }
+        if req.json_out { return (0, pretty_json(ModelsListReply { models: items })) }
+        return (0, plain)
+    }
+
+    if req.cmd == "self-shot" {
+        return run_self_shot(req.arg1, req.json_out)
+    }
+
+    err_out("unknown command '${req.cmd}'", req.json_out)
+}
+
+pub fn serve_ipc_forever() needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, macui.AppKit, RecorSys } {
+    let home = recor_home()
+    if home.is_empty() { return }
+    // this process has the app lock, so a socket that is still there is a dead one's
+    let sock = ipc_socket_path(home)
+    let _ = macui.try_remove_file(sock)
+    let listener = std.sys.Unix.listen_with_mode(sock, 16, 384) catch { std.sys.IoError { .. } => return }
+    while true {
+        let peer = std.sys.Unix.accept(listener) catch { std.sys.IoError { .. } => { nap(200); continue } }
+        let pool = macui.AppKit.pool_push()
+        let raw = ipc_read_request(peer)
+        if raw.is_empty() {
+            std.sys.Net.close_quiet(move peer)
+        } else {
+            let box = macui.dict()
+            macui.put(box, macui.lit(c"request"), macui.ns(raw))
+            macui.AppKit.dispatch_sync(macui.main_queue(), macui.block(RecorSys.ipc_main_cmd_cb().raw(), box))
+            let code = macui.msg(macui.msg1(box, c"objectForKey:", macui.lit(c"code")), c"longValue")
+            macui.ipc_answer(move peer, code.to_u8(), std.bytes.of_str(macui.text_of(macui.msg1(box, c"objectForKey:", macui.lit(c"answer")))).view_of())
+        }
+        macui.AppKit.pool_pop(pool)
+    }
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// Runs `f` as the only Recor app with this home folder, or not at all.
+pub fn as_only_app(f: () -> () from { f }) needs { std.sys.Env, std.sys.Fs } {
+    let home = recor_home()
+    let _ = std.sys.Fs.make_dir_all(config_dir(home)) catch { std.sys.IoError { .. } => { f(); return } }
+    let fd = std.sys.Fs.open(std.path.join(config_dir(home), "app.lock"), .ReadWriteCreate) catch { std.sys.IoError { .. } => { f(); return } }
+    let held = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+    if held.is_ok() { f() }
+    let _ = close_file(move fd)
+}

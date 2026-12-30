@@ -1,0 +1,330 @@
+namespace recor
+
+// Recor's Dock and Menu Bar App, Global Carbon Hotkeys, Status Icon, and App Lifecycle,
+// sharing `macui` menu rows, status pill, and launch-at-login with Lancet.
+
+// Four-letter Carbon codes: 'keyb', '----', 'hkid', 'RCHK'.
+priv const KEYBOARD: u32 = 1801812322
+priv const DIRECT_OBJECT: u32 = 757935405
+priv const HOTKEY_ID: u32 = 1751869796
+priv const SIGNATURE: u64 = 1380141131
+
+@c_fn("rc_hotkey")
+pub fn rc_hotkey(next: u64, event: u64, user: u64) -> i32 {
+    provide { macui.AppKit, RecorSys } {
+        let id: [u32; 2] = [0, 0]
+        let err = macui.AppKit.event_param(event, DIRECT_OBJECT, HOTKEY_ID, 0, 8, 0, mut id)
+        if err != 0 { return err }
+        macui.on_main(RecorSys.hotkey_run_cb().raw(), macui.boxed_int(id[1].to_u64()))
+        0
+    }
+}
+
+@c_fn("rc_hotkey_run")
+pub fn rc_hotkey_run(b: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys, tinyasr.Blas } {
+            let id = macui.msg(macui.captured(b), c"longValue")
+            if id == 1 { toggle_record_action(false) }
+            else if id == 2 { show_workspace() }
+        }
+    }
+}
+
+pub fn register_hotkeys() needs { std.sys.Env, std.sys.Fs, macui.AppKit, RecorSys } {
+    let target = macui.AppKit.event_target()
+    if macui.global(c"rcKeyHandler") == 0 {
+        let spec: [u32; 2] = [KEYBOARD, 5]
+        let handle: u64 = 0
+        let _ = macui.AppKit.install_handler(target, RecorSys.hotkey_cb().raw(), 1, spec, 0, mut handle)
+        macui.set_global_word(c"rcKeyHandler", handle)
+    }
+    let held = macui.global_list(c"rcKeys")
+    for i in 0u64..macui.count(held) {
+        let _ = macui.AppKit.unregister_hotkey(macui.msg(macui.at(held, i), c"longValue"))
+    }
+    macui.call(held, c"removeAllObjects")
+
+    let k = load_settings().hotkeys
+    let pairs: [(u64, macui.HotkeyBinding); 2] = [
+        (1, k.toggle_record),
+        (2, k.show_app),
+    ]
+    for p in pairs {
+        if p.1.key_code < 0 { continue }
+        let handle: u64 = 0
+        let id = SIGNATURE + p.0 * 4294967296
+        let err = macui.AppKit.register_hotkey(p.1.key_code.to_u32(), p.1.modifiers, id, target, 0, mut handle)
+        if err == 0 && handle != 0 {
+            macui.call1(held, c"addObject:", macui.boxed_int(handle))
+        }
+    }
+}
+
+// Crisp template waveform glyph for the macOS menu bar.
+@c_fn("rc_menu_icon")
+pub fn rc_menu_icon(b: u64, x: f64, y: f64, w: f64, h: f64) -> bool {
+    provide { macui.AppKit } {
+        let black = macui.msg(macui.cls(c"NSColor"), c"blackColor")
+        let heights: [f64; 5] = [5.0, 10.5, 13.5, 8.5, 5.5]
+        for i in 0u64..5 {
+            let bh = heights[i]
+            let bx = 2.4 + i.to_f64() * 3.1
+            let by = (18.0 - bh) * 0.5
+            macui.fill_round(macui.rect(bx, by, 1.8, bh), 0.9, black)
+        }
+        true
+    }
+}
+
+/// A menu item whose key equivalent takes Shift as well.
+priv fn shift_item(menu: u64, title: std.ffi.CStr, action: std.ffi.CStr, key: std.ffi.CStr) needs { macui.AppKit } {
+    let i = macui.menu_add(menu, title, action, key)
+    macui.call1(i, c"setKeyEquivalentModifierMask:", 1179648) // Shift | Command
+}
+
+priv fn install_main_menu() needs { macui.AppKit } {
+    let bar = macui.new(c"NSMenu")
+    let own = macui.new(c"NSMenuItem")
+    let m = macui.menu_new(c"Recor")
+    let _ = macui.menu_add(m, c"Settings…", c"actPrefs:", c",")
+    macui.separate(m)
+    let _ = macui.menu_add(m, c"Quit Recor", c"terminate:", c"q")
+    macui.call1(own, c"setSubmenu:", m)
+    macui.call1(bar, c"addItem:", own)
+
+    let note = macui.new(c"NSMenuItem")
+    let n = macui.menu_new(c"Note")
+    let _ = macui.menu_add(n, c"New Note", c"actNewNote:", c"n")
+    let _ = macui.menu_add(n, c"Start or Stop Recording", c"actToggleHere:", c"r")
+    shift_item(n, c"Enhance", c"actEnhance:", c"g")
+    shift_item(n, c"Copy as Markdown", c"actCopyMd:", c"c")
+    macui.separate(n)
+    let _ = macui.menu_add(n, c"Close Window", c"performClose:", c"w")
+    macui.call1(note, c"setSubmenu:", n)
+    macui.call1(bar, c"addItem:", note)
+
+    let view = macui.new(c"NSMenuItem")
+    let v = macui.menu_new(c"View")
+    let tabs = [(c"Notes", c"1"), (c"Enhanced", c"2"), (c"Transcript", c"3")]
+    for i in 0u64..3 {
+        let it = macui.menu_add(v, tabs[i].0, c"actShowTab:", tabs[i].1)
+        macui.call1(it, c"setTag:", i)
+    }
+    macui.separate(v)
+    let _ = macui.menu_add(v, c"Ask Recor", c"actAsk:", c"j")
+    let _ = macui.menu_add(v, c"Quick Actions", c"actPalette:", c"k")
+    macui.call1(view, c"setSubmenu:", v)
+    macui.call1(bar, c"addItem:", view)
+
+    let edit = macui.new(c"NSMenuItem")
+    let e = macui.menu_new(c"Edit")
+    let _ = macui.menu_add(e, c"Undo", c"undo:", c"z")
+    let _ = macui.menu_add(e, c"Redo", c"redo:", c"Z")
+    macui.separate(e)
+    let _ = macui.menu_add(e, c"Cut", c"cut:", c"x")
+    let _ = macui.menu_add(e, c"Copy", c"copy:", c"c")
+    let _ = macui.menu_add(e, c"Paste", c"paste:", c"v")
+    let _ = macui.menu_add(e, c"Select All", c"selectAll:", c"a")
+    macui.call1(edit, c"setSubmenu:", e)
+    macui.call1(bar, c"addItem:", edit)
+    macui.call1(macui.app(), c"setMainMenu:", bar)
+}
+
+@c_fn("rc_menu_fill")
+pub fn rc_menu_fill(this: u64, cmd: u64, menu: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit } {
+            macui.call(menu, c"removeAllItems")
+            let s = load_settings()
+            let aud = audio_snapshot()
+
+            let rec_title = if aud.recording { c"Stop Recording" } else { c"Start Recording" }
+            let rec_sym = if aud.recording { c"stop.circle.fill" } else { c"record.circle" }
+            let _ = macui.menu_row(menu, this, rec_title, rec_sym, c"actToggleRecord:", s.hotkeys.toggle_record)
+            let _ = macui.menu_row(menu, this, c"New Note", c"square.and.pencil", c"actNewNote:", macui.HotkeyBinding {})
+            let _ = macui.menu_row(menu, this, c"Open Recor", c"macwindow", c"actShowApp:", s.hotkeys.show_app)
+            macui.separate(menu)
+
+            let _ = macui.menu_row(menu, this, c"Quick Actions…", c"magnifyingglass", c"actPalette:", macui.HotkeyBinding {})
+            let _ = macui.menu_row(menu, this, c"Ask Recor…", c"sparkles", c"actAsk:", macui.HotkeyBinding {})
+            let _ = macui.menu_row(menu, this, c"Enhance Open Note", c"wand.and.stars", c"actEnhance:", macui.HotkeyBinding {})
+            macui.separate(menu)
+
+            let notes = list_notes()
+            let lim = std.num.min(3u64, notes.len())
+            for i in 0u64..lim {
+                let it = macui.menu_add(menu, c"Note", c"actRecentNote:", c"")
+                macui.call1(it, c"setTitle:", macui.ns(notes[i].title))
+                macui.call1(it, c"setTarget:", this)
+                macui.call1(it, c"setRepresentedObject:", macui.ns(notes[i].id))
+                macui.call1(it, c"setImage:", macui.symbol(c"doc.text", 12.5, macui.REGULAR))
+            }
+            if lim > 0 { macui.separate(menu) }
+
+            macui.plain_row(menu, this, c"Settings…", c"gearshape", c"actPrefs:", c",")
+            macui.plain_row(menu, this, c"Quit Recor", c"power", c"actQuit:", c"q")
+        }
+    }
+}
+
+@c_fn("rc_app_action")
+pub fn rc_app_action(this: u64, cmd: u64, sender: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys, tinyasr.Blas } {
+            if cmd == macui.sel(c"actToggleRecord:") { toggle_record_action(false) }
+            else if cmd == macui.sel(c"actToggleHere:") { toggle_record_action(true) }
+            else if cmd == macui.sel(c"actShowTab:") { show_workspace(); show_tab(macui.msg(sender, c"tag")) }
+            else if cmd == macui.sel(c"actCopyMd:") { copy_active_note() }
+            else if cmd == macui.sel(c"actNewNote:") { let _ = create_new_note(""); show_workspace() }
+            else if cmd == macui.sel(c"actShowApp:") { show_workspace() }
+            else if cmd == macui.sel(c"actPalette:") { open_palette() }
+            else if cmd == macui.sel(c"actAsk:") { toggle_ask_panel() }
+            else if cmd == macui.sel(c"actEnhance:") { show_workspace(); enhance_active_note() }
+            else if cmd == macui.sel(c"actRecentNote:") {
+                if flush_editor_to_disk() { open_note(macui.text_of(macui.msg(sender, c"representedObject"))) }
+                show_workspace()
+            }
+            else if cmd == macui.sel(c"actPrefs:") { show_prefs(0) }
+            else if cmd == macui.sel(c"actQuit:") { macui.call1(macui.app(), c"terminate:", 0) }
+        }
+    }
+}
+
+@c_fn("rc_app_start")
+pub fn rc_app_start(this: u64, cmd: u64, note: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys } {
+            // NSApplicationActivationPolicyRegular: in the Dock and ⌘Tab, besides the menu bar
+            macui.call1(macui.app(), c"setActivationPolicy:", 0)
+            install_main_menu()
+
+            let item = macui.AppKit.d1(macui.msg(macui.cls(c"NSStatusBar"), c"systemStatusBar"), macui.sel(c"statusItemWithLength:"), -2.0)
+            macui.set_status_item(item)
+            let button = macui.msg(item, c"button")
+            let img = macui.image_drawn(macui.pt(18.0, 18.0), RecorSys.menu_icon_cb().raw(), 0)
+            macui.call1(img, c"setTemplate:", 1)
+            macui.call1(button, c"setImage:", img)
+            macui.call1(button, c"setToolTip:", macui.lit(c"Recor"))
+            let menu = macui.menu_new(c"Recor")
+            macui.call1(menu, c"setDelegate:", this)
+            macui.call1(item, c"setMenu:", menu)
+
+            renew_login_item()
+            register_hotkeys()
+            start_meeting_detector()
+            macui.AppKit.dispatch_async(macui.AppKit.dispatch_queue(33, 0), macui.block(RecorSys.ipc_serve_cb().raw(), 0))
+            show_workspace()
+            recover_recordings()
+        }
+    }
+}
+
+/// Opening Recor again (Finder, Spotlight, `open`) while it runs shows its window.
+@c_fn("rc_app_reopen")
+pub fn rc_app_reopen(this: u64, cmd: u64, app: u64, visible: bool) -> bool {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys } { show_workspace() }
+    }
+    false
+}
+
+/// ⌘Tab to Recor with its window closed or in the Dock opens the window, unless it came forward for another
+/// one, like Quick Actions or Settings.
+@c_fn("rc_app_active")
+pub fn rc_app_active(this: u64, cmd: u64, note: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys } {
+            let all = macui.msg(macui.app(), c"windows")
+            for i in 0u64..macui.count(all) {
+                let w = macui.at(all, i)
+                if macui.flag(w, c"isVisible") && macui.flag(w, c"canBecomeKeyWindow") { return }
+            }
+            show_workspace()
+        }
+    }
+}
+
+@c_fn("rc_ipc_serve")
+pub fn rc_ipc_serve(b: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys, tinyasr.Blas } {
+            serve_ipc_forever()
+        }
+    }
+}
+
+@c_fn("rc_app_stop")
+pub fn rc_app_stop(this: u64, cmd: u64, note: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys } {
+            // recordings and typing were taken care of in rc_app_may_stop
+            let _ = macui.try_remove_file(ipc_socket_path(recor_home()))
+        }
+    }
+}
+
+/// Quitting with something that can't be written to disk would lose it, so that asks first.
+/// NSApplicationTerminateReply: 0 cancel, 1 now.
+@c_fn("rc_app_may_stop")
+pub fn rc_app_may_stop(this: u64, cmd: u64, app: u64) -> u64 {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys } {
+            let typed = flush_editor_to_disk()
+            let heard = stop_for_quit()
+            if typed && heard { return 1 }
+            let what = if heard { "your last changes to the open note" } else if typed { "the end of the recording" } else { "the end of the recording and your last changes to the open note" }
+            let a = macui.new(c"NSAlert")
+            macui.call1(a, c"setMessageText:", macui.ns("Recor can't save $what"))
+            macui.call1(a, c"setInformativeText:", macui.lit(c"The disk is full or can't be written to. Keep Recor open, free up space, and it saves by itself. Quitting now loses it."))
+            let _ = macui.msg1(a, c"addButtonWithTitle:", macui.lit(c"Keep Open"))
+            let _ = macui.msg1(a, c"addButtonWithTitle:", macui.lit(c"Quit Anyway"))
+            // NSAlertSecondButtonReturn
+            return if macui.msg(a, c"runModal") == 1001 { 1 } else { 0 }
+        }
+    }
+    1
+}
+
+pub fn install_all_classes() needs { macui.AppKit, RecorSys } {
+    macui.install_classes()
+    let d = macui.class_begin(c"RecorApp", c"NSObject")
+    if d != 0 {
+        macui.method(d, c"applicationDidFinishLaunching:", macui.VOID_OBJ, RecorSys.app_start_cb().raw())
+        macui.method(d, c"applicationShouldTerminate:", c"Q@:@", RecorSys.app_may_stop_cb().raw())
+        macui.method(d, c"applicationWillTerminate:", macui.VOID_OBJ, RecorSys.app_stop_cb().raw())
+        macui.method(d, c"applicationShouldHandleReopen:hasVisibleWindows:", c"B@:@B", RecorSys.app_reopen_cb().raw())
+        macui.method(d, c"applicationDidBecomeActive:", macui.VOID_OBJ, RecorSys.app_active_cb().raw())
+        macui.method(d, c"menuNeedsUpdate:", macui.VOID_OBJ, RecorSys.menu_fill_cb().raw())
+        let act = RecorSys.app_action_cb().raw()
+        macui.method(d, c"actToggleRecord:", macui.VOID_OBJ, act)
+        macui.method(d, c"actToggleHere:", macui.VOID_OBJ, act)
+        macui.method(d, c"actShowTab:", macui.VOID_OBJ, act)
+        macui.method(d, c"actCopyMd:", macui.VOID_OBJ, act)
+        macui.method(d, c"actNewNote:", macui.VOID_OBJ, act)
+        macui.method(d, c"actShowApp:", macui.VOID_OBJ, act)
+        macui.method(d, c"actPalette:", macui.VOID_OBJ, act)
+        macui.method(d, c"actAsk:", macui.VOID_OBJ, act)
+        macui.method(d, c"actEnhance:", macui.VOID_OBJ, act)
+        macui.method(d, c"actRecentNote:", macui.VOID_OBJ, act)
+        macui.method(d, c"actPrefs:", macui.VOID_OBJ, act)
+        macui.method(d, c"actQuit:", macui.VOID_OBJ, act)
+        macui.AppKit.register_class(d)
+    }
+    install_audio_classes()
+    install_pill_classes()
+    install_window_classes()
+    install_palette_classes()
+    install_prefs_classes()
+}
+
+pub fn run_app() needs { macui.AppKit, RecorSys } {
+    let pool = macui.AppKit.pool_push()
+    let a = macui.app()
+    install_all_classes()
+    let d = macui.new(c"RecorApp")
+    macui.set_global(c"rcApp", d)
+    macui.call1(a, c"setDelegate:", d)
+    macui.call(a, c"run")
+    macui.AppKit.pool_pop(pool)
+}

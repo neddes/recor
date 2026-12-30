@@ -1,0 +1,443 @@
+namespace recor
+
+// Granola-inspired meeting notes storage (~/.config/recor/notes/*.json), templates,
+// full-text search, and clean Markdown export.
+
+@derive(std.Json)
+pub struct TranscriptLine {
+    pub speaker: str = "Me"      // "" when nobody knows, as in an imported file
+    pub text: str = ""
+    pub start_sec: f32 = 0.0f32
+    pub end_sec: f32 = 0.0f32
+    pub language: str = ""
+}
+
+@derive(std.Json)
+pub struct ChatTurn {
+    pub question: str = ""
+    pub answer: str = ""
+}
+
+/// A recording whose transcript is in the note.
+@derive(std.Json)
+pub struct NoteRecording {
+    pub id: str = ""
+    pub seconds: u32 = 0
+}
+
+@derive(std.Json)
+pub struct MeetingNote {
+    pub id: str = ""
+    pub title: str = "Untitled Meeting"
+    pub folder: str = "Meetings"
+    pub created_at: str = ""
+    pub updated_at: str = ""
+    pub duration_sec: u32 = 0
+    pub language: str = "en"
+    pub template: str = "general"
+    pub user_notes: str = ""
+    pub enhanced_notes: str = ""
+    pub transcript: Vec<TranscriptLine> = []
+    pub chat: Vec<ChatTurn> = []
+    pub recordings: Vec<NoteRecording> = []
+}
+
+pub struct MeetingTemplate {
+    pub id: str
+    pub name: str
+    pub description: str
+    pub prompt: str
+}
+
+pub fn all_templates() -> Vec<MeetingTemplate> {
+    [
+        MeetingTemplate {
+            id: "general",
+            name: "Auto / General",
+            description: "Balanced summary, key points, decisions, and action items",
+            prompt: "Organize into concise bullet sections: ## Summary, ## Key Points, ## Decisions, and ## Action Items. Blend the user's shorthand notes with exact details from the transcript.",
+        },
+        MeetingTemplate {
+            id: "customer",
+            name: "Customer Call",
+            description: "Context, pain points, pricing/scope, objections, next steps",
+            prompt: "Summarize as a customer discovery / account call: ## Account Context, ## Pain Points & Needs, ## Pricing & Scope, and ## Next Steps.",
+        },
+        MeetingTemplate {
+            id: "one_on_one",
+            name: "1:1 Check-in",
+            description: "Wins, blockers, feedback, and commitments",
+            prompt: "Summarize as a 1:1 check-in with sections: ## Top of Mind, ## Blockers & Support, ## Feedback, and ## Commitments.",
+        },
+        MeetingTemplate {
+            id: "standup",
+            name: "Team Sync",
+            description: "Progress updates, blockers, and owners",
+            prompt: "Summarize concisely for a team standup: ## Progress, ## Up Next, ## Blockers, and ## Action Items.",
+        },
+        MeetingTemplate {
+            id: "interview",
+            name: "User Interview",
+            description: "Jobs-to-be-done, verbatim quotes, and product insights",
+            prompt: "Summarize as a user research interview: ## Participant Background, ## Jobs to Be Done, ## Notable Quotes, and ## Product Insights.",
+        },
+    ]
+}
+
+pub fn find_template(id: str) -> MeetingTemplate {
+    let all = all_templates()
+    for t in all {
+        if t.id == id { return t.clone() }
+    }
+    all[0].clone()
+}
+
+pub fn format_mmss(sec: u32) -> str {
+    let m = sec / 60
+    let s = sec % 60
+    let ms = if m < 10 { "0$m" } else { "$m" }
+    let ss = if s < 10 { "0$s" } else { "$s" }
+    "$ms:$ss"
+}
+
+pub fn format_timestamp_f32(sec: f32) -> str {
+    let s = if sec < 0.0f32 { 0u32 } else { std.f32.floor(sec).to_u32() }
+    format_mmss(s)
+}
+
+pub fn note_path(home: str, id: str) -> str {
+    std.path.join(notes_dir(home), "$id.json")
+}
+
+/// Note ids name files, so only letters, digits, "-" and "_" are allowed in one.
+pub fn is_note_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 80 { return false }
+    for i in 0u64..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95
+        if !ok { return false }
+    }
+    true
+}
+
+/// Closes a file whose data is already read or written; false when the system complains.
+pub fn close_file(move fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+/// Runs `f` while holding a lock shared by every thread and process that writes notes and recordings. It
+/// isn't reentrant: `f` must not take it again. False when the lock can't be taken or `f` says so.
+pub fn with_notes_lock(home: str, f: () -> bool from { f }) -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.make_dir_all(notes_dir(home)) catch { std.sys.IoError { .. } => return false }
+    let fd = std.sys.Fs.open(std.path.join(config_dir(home), "notes.lock"), .ReadWriteCreate) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let held = try std.sys.Fs.lock(fd, .Exclusive)
+    let ok = if held is .Ok(_) { f() } else { false }
+    let _ = close_file(move fd)
+    ok
+}
+
+pub fn move_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.rename(a, b) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+/// Writes next to the file and renames over it, so a crash leaves the old or the new text, never half.
+pub fn write_text_atomic(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let tmp = "$path.tmp"
+    std.sys.write_text(tmp, text) catch { std.sys.IoError { .. } => return false }
+    move_file(tmp, path)
+}
+
+/// Under the notes lock only.
+pub fn write_note(home: str, note: MeetingNote) -> bool needs { std.sys.Fs } {
+    let compact = std.json.encode(note)
+    let pretty = std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
+    write_text_atomic(note_path(home, note.id), pretty)
+}
+
+pub fn save_note(note: MeetingNote) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let home = recor_home()
+    if home.is_empty() || !is_note_id(note.id) { return false }
+    with_notes_lock(home) { write_note(home, note) }
+}
+
+/// Saves a new note. False when there is one with that id already, which stays as it is.
+pub fn add_note(note: MeetingNote) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let home = recor_home()
+    if home.is_empty() || !is_note_id(note.id) { return false }
+    with_notes_lock(home) { read_note(home, note.id) is .Missing && write_note(home, note) }
+}
+
+pub enum NoteRead {
+    Found(MeetingNote),
+    Missing,
+    Unreadable, // it exists, but can't be read: never a reason to throw its audio away
+}
+
+pub fn read_note(home: str, id: str) -> NoteRead needs { std.sys.Fs } {
+    if home.is_empty() || !is_note_id(id) { return .Missing }
+    let there = std.sys.Fs.exists(note_path(home, id)) catch { std.sys.IoError { .. } => return .Unreadable }
+    if !there { return .Missing }
+    let raw = std.sys.Fs.read_text(note_path(home, id)) catch {
+        std.sys.IoError { .. } => return .Unreadable
+        std.Malformed { .. } => return .Unreadable
+    }
+    let note = std.json.decode<MeetingNote>(raw) catch { std.json.Bad { .. } => return .Unreadable }
+    // the file's name decides: a copied file is a note of its own, not a second way to write the first
+    note.id = id.clone()
+    .Found(note)
+}
+
+/// Changes one note without losing what another thread or the CLI wrote meanwhile: reads it again under
+/// the lock, applies `f`, writes it. False when the note is gone.
+pub fn update_note(id: str, now: str, f: (mut MeetingNote) -> () from { f }) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let home = recor_home()
+    if home.is_empty() || !is_note_id(id) { return false }
+    with_notes_lock(home) {
+        match read_note(home, id) {
+            .Found(note) => {
+                f(mut note)
+                note.updated_at = now.clone()
+                write_note(home, note)
+            }
+            _ => false
+        }
+    }
+}
+
+pub fn load_note(id: str) -> Option<MeetingNote> needs { std.sys.Env, std.sys.Fs } {
+    match read_note(recor_home(), id) {
+        .Found(note) => .Some(note)
+        _ => .None
+    }
+}
+
+/// Deletes a note and its audio. Under the lock, so a transcript that is just being
+/// saved can't bring the note back. When the audio can't be removed the note stays too.
+pub fn delete_note(id: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let home = recor_home()
+    if home.is_empty() || !is_note_id(id) { return false }
+    with_notes_lock(home) {
+        let gone = true
+        for r in list_recordings(home) {
+            if r.note_id == id && !remove_recording(home, r.id) { gone = false }
+        }
+        if read_note(home, id) is .Found(note) {
+            for r in note.recordings {
+                let path = kept_audio(home, r.id)
+                // a copied note file has the same recordings
+                if path.is_empty() || used_elsewhere(home, id, r.id) { continue }
+                std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => { gone = false } }
+            }
+        }
+        gone && remove_note_file(home, id)
+    }
+}
+
+priv fn used_elsewhere(home: str, note_id: str, rec_id: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    for n in list_notes() { if n.id != note_id && has_recording(n, rec_id) { return true } }
+    false
+}
+
+pub fn remove_note_file(home: str, id: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.remove(note_path(home, id)) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+pub fn has_recording(note: MeetingNote, id: str) -> bool {
+    for r in note.recordings { if r.id == id { return true } }
+    false
+}
+
+/// Puts a recording's transcript into a note, where it belongs in time: recordings follow each other in the
+/// order they were made (their ids start with the date), whichever is transcribed first. Adding one twice
+/// changes nothing.
+pub fn add_recording(mut note: MeetingNote, rec: NoteRecording, lines: [TranscriptLine]) {
+    if has_recording(note, rec.id) { return }
+    let known: u32 = 0
+    let before: u32 = 0
+    let at: u64 = 0
+    for r in note.recordings {
+        known += r.seconds
+        if r.id < rec.id { before += r.seconds; at += 1 }
+    }
+    // notes from before recordings were kept track of start with what they already had
+    let offset = (before + (if note.duration_sec > known { note.duration_sec - known } else { 0u32 })).to_f32()
+    let last = at == note.recordings.len()
+    let out: Vec<TranscriptLine> = []
+    let later: Vec<TranscriptLine> = []
+    for l in note.transcript {
+        if last || l.start_sec < offset {
+            out.push(l.clone())
+        } else {
+            let moved = l.clone()
+            moved.start_sec += rec.seconds.to_f32()
+            moved.end_sec += rec.seconds.to_f32()
+            later.push(moved)
+        }
+    }
+    for l in lines {
+        let moved = l.clone()
+        moved.start_sec += offset
+        moved.end_sec += offset
+        out.push(moved)
+    }
+    for l in later { out.push(l.clone()) }
+    note.transcript = move out
+    note.duration_sec += rec.seconds
+    note.recordings.push(rec.clone())
+    note.recordings.sort_by { a, b => std.Ord.cmp(a.id, b.id) }
+}
+
+priv fn note_sort_key(n: MeetingNote) -> str { "${n.created_at} ${n.id}" }
+
+pub fn list_notes() -> Vec<MeetingNote> needs { std.sys.Env, std.sys.Fs } {
+    let home = recor_home()
+    if home.is_empty() { return [] }
+    let dir = notes_dir(home)
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return [] }
+    let notes: Vec<MeetingNote> = []
+    for e in entries {
+        if !e.name.ends_with(".json") { continue }
+        let id = e.name[0..e.name.len() - 5].clone()
+        if read_note(home, id) is .Found(n) { notes.push(n) }
+    }
+    // Newest first. Dates are ISO 8601, so text order is time order.
+    let n = notes.len()
+    for i in 0u64..n {
+        let best = i
+        for j in (i + 1)..n {
+            if note_sort_key(notes[j]) > note_sort_key(notes[best]) { best = j }
+        }
+        if best != i {
+            let tmp = notes[i].clone()
+            notes[i] = notes[best].clone()
+            notes[best] = move tmp
+        }
+    }
+    notes
+}
+
+pub fn note_matches(note: MeetingNote, query: str) -> bool {
+    let q = std.text.lower(query.trim())
+    if q.is_empty() { return true }
+    if std.text.lower(note.title).contains(q) { return true }
+    if std.text.lower(note.user_notes).contains(q) { return true }
+    if std.text.lower(note.enhanced_notes).contains(q) { return true }
+    if std.text.lower(note.folder).contains(q) { return true }
+    for line in note.transcript {
+        if std.text.lower(line.text).contains(q) { return true }
+    }
+    false
+}
+
+/// The languages spoken, most text first: "nl", or "nl, en" for a call in two languages.
+pub fn note_languages(note: MeetingNote) -> str {
+    let found = spoken_languages(note.transcript.view_of())
+    if found.is_empty() { return note.language.clone() }
+    let out = found[0].clone()
+    for i in 1u64..found.len() { out.push(", ${found[i]}") }
+    out
+}
+
+pub fn spoken_languages(lines: [TranscriptLine]) -> Vec<str> {
+    let sums: Vec<(str, u64)> = []
+    for l in lines {
+        if l.language.is_empty() { continue }
+        let seen = false
+        for i in 0u64..sums.len() {
+            if sums[i].0 == l.language { sums[i].1 += l.text.len(); seen = true }
+        }
+        if !seen { sums.push((l.language.clone(), l.text.len())) }
+    }
+    sums.sort_by { a, b => std.Ord.cmp(b.1, a.1) }
+    let out: Vec<str> = []
+    for x in sums { out.push(x.0.clone()) }
+    out
+}
+
+/// Nothing was written or transcribed in it.
+pub fn MeetingNote.is_blank(n: MeetingNote) -> bool {
+    n.user_notes.trim().is_empty() && n.enhanced_notes.is_empty() && n.transcript.is_empty() && n.recordings.is_empty()
+}
+
+pub fn TranscriptLine.said_by(l: TranscriptLine) -> str { if l.speaker.is_empty() { "" } else { "${l.speaker}: " } }
+
+pub fn note_transcript_text(note: MeetingNote) -> str {
+    let out = ""
+    for line in note.transcript {
+        let ts = format_timestamp_f32(line.start_sec)
+        out.push("[$ts] ${line.said_by()}${line.text}\n")
+    }
+    out
+}
+
+pub fn note_to_markdown(note: MeetingNote) -> str {
+    let out = "# ${note.title}\n\n"
+    out.push("- **Date:** ${note.created_at}\n")
+    out.push("- **Duration:** ${format_mmss(note.duration_sec)}\n")
+    out.push("- **Language:** ${note_languages(note)}\n")
+    out.push("- **Template:** ${find_template(note.template).name}\n\n")
+    if !note.enhanced_notes.is_empty() {
+        out.push("${note.enhanced_notes}\n\n")
+    }
+    if !note.user_notes.is_empty() {
+        out.push("## My Notes\n\n${note.user_notes}\n\n")
+    }
+    if !note.transcript.is_empty() {
+        out.push("## Transcript\n\n")
+        for line in note.transcript {
+            let ts = format_timestamp_f32(line.start_sec)
+            out.push(if line.speaker.is_empty() { "`$ts` ${line.text}\n\n" } else { "**${line.speaker}** (`$ts`): ${line.text}\n\n" })
+        }
+    }
+    out
+}
+
+/// Made-up notes for the screenshots only. They go into a scratch RECOR_HOME, never into real notes.
+pub fn write_demo_notes() needs { std.sys.Env, std.sys.Fs } {
+    let n1 = MeetingNote {
+        id: "note-20261230-0900",
+        title: "Q1 Product & Pricing Sync",
+        folder: "Meetings",
+        created_at: "2026-12-30T09:00:00+01:00",
+        updated_at: "2026-12-30T09:32:00",
+        duration_sec: 1940,
+        language: "en",
+        template: "customer",
+        user_notes: "- Margin targets look strong on direct fulfillment\n- Need faster turnaround on enterprise quotes\n- Follow up with Sam on Q1 volume commitments\n- Ship Recor local transcription with TinyASR",
+        enhanced_notes: "## Account Context\n- Reviewed Q1 direct fulfillment margins and enterprise turnaround bottlenecks.\n- Confirmed on-device TinyASR transcription as default for private customer calls (no meeting bot required).\n\n## Pain Points & Needs\n- Enterprise quote turnaround currently takes 48h; target is same-day.\n- Need searchable local transcript archive across Dutch and English calls.\n\n## Pricing & Scope\n- Volume tier threshold stays at 10k units/quarter with 14% margin floor.\n\n## Next Steps\n- [ ] Send updated Q1 volume brief to Sam before Thursday.\n- [ ] Enable Dutch (`nl-sv-no-da-is-af.tzf`) pack alongside English in Recor.",
+        transcript: [
+            TranscriptLine { speaker: "Me", text: "Thanks for jumping on. Let's walk through the Q1 pricing brief and margin targets first.", start_sec: 4.0f32, end_sec: 11.2f32 },
+            TranscriptLine { speaker: "Other", text: "Sounds good. On direct fulfillment we're seeing strong unit economics, especially above ten thousand units per quarter.", start_sec: 12.1f32, end_sec: 21.4f32 },
+            TranscriptLine { speaker: "Me", text: "Great, let's lock the fourteen percent margin floor and aim for same-day turnaround on enterprise quotes.", start_sec: 22.8f32, end_sec: 31.0f32 },
+            TranscriptLine { speaker: "Other", text: "Agreed. Can you send the updated volume brief to Sam before Thursday so we can finalize the schedule?", start_sec: 32.5f32, end_sec: 40.6f32 },
+            TranscriptLine { speaker: "Me", text: "Will do, I'll share it right after this call and switch Recor over to capture Dutch calls locally too.", start_sec: 41.2f32, end_sec: 49.0f32 },
+        ],
+        chat: [],
+    }
+
+    let n2 = MeetingNote {
+        id: "note-20261229-1500",
+        title: "Lancet & Recor Design System",
+        folder: "1:1s",
+        created_at: "2026-12-29T15:00:00+01:00",
+        updated_at: "2026-12-29T15:24:00",
+        duration_sec: 1420,
+        language: "en",
+        template: "general",
+        user_notes: "- Standardize obsidian surfaces, cards, pills, and shortcuts in pkg/macui\n- Keep idle RAM low\n- Both apps share Cmd+K palette and menu bar status pill",
+        enhanced_notes: "## Summary\n- Aligned Lancet and Recor on a single pure-Blood `macui` design system.\n\n## Key Points\n- Shared obsidian palette (`#17171A` canvas, `#131316` sidebar, `#E84F44` primary accent) and native SF Symbols.\n- Telegram TinyASR runs locally in pure Blood at >12x realtime on Apple Silicon.\n\n## Decisions\n- Standardized `MuiCard`, `MuiPill`, `MuiKeyPanel`, controls, hotkeys, and Unix socket IPC in `pkg/macui`.\n\n## Action Items\n- [ ] Benchmark Recor idle footprint against Granola baseline.",
+        transcript: [
+            TranscriptLine { speaker: "Me", text: "We should pull the obsidian cards, notification pill, and hotkey recorder out of Lancet into a shared macui package.", start_sec: 2.0f32, end_sec: 10.5f32 },
+            TranscriptLine { speaker: "Other", text: "That keeps both Lancet and Recor visually identical while staying under twenty megabytes idle.", start_sec: 11.4f32, end_sec: 18.8f32 },
+        ],
+        chat: [],
+    }
+
+    let _ = save_note(n1)
+    let _ = save_note(n2)
+}

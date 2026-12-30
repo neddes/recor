@@ -1,0 +1,341 @@
+namespace recor
+
+// Recordings on disk. Audio goes to ~/.config/recor/recordings/<id>/{mic,sys}.wav while it comes in, and
+// the transcriber reads it from there. The folder is removed only once its transcript is in the note and its
+// audio is in ~/.config/recor/audio, so a crash, a missing model or a full disk never costs a meeting: the
+// next launch picks it up again.
+
+@derive(std.Json)
+pub struct Recording {
+    pub id: str = ""
+    pub note_id: str = ""
+    pub language: str = "auto"
+    pub started_at: str = ""
+    pub state: str = "recording" // recording, stopped, failed
+    pub error: str = ""
+    pub sealed: bool = false     // all of its audio is on disk
+    pub source: str = ""         // the file it was imported from; "" for Recor's own
+}
+
+/// The audio is there but can't be read.
+pub struct CannotRead { pub why: str }
+
+pub const REC_MIC: u64 = 0
+pub const REC_SYS: u64 = 1
+priv const WAV_HEADER: u64 = 44
+
+pub fn recording_dir(home: str, id: str) -> str { std.path.join(recordings_dir(home), id) }
+pub fn channel_path(home: str, id: str, ch: u64) -> str {
+    std.path.join(recording_dir(home, id), if ch == REC_MIC { "mic.wav" } else { "sys.wav" })
+}
+
+pub fn make_recording_dir(home: str, id: str) -> bool needs { std.sys.Fs } {
+    if !is_note_id(id) { return false }
+    let _ = std.sys.Fs.make_dir_all(recordings_dir(home)) catch { std.sys.IoError { .. } => return false }
+    // for the user's eyes only
+    let there = std.sys.Fs.exists(recording_dir(home, id)) catch { std.sys.IoError { .. } => false }
+    if !there { std.sys.Fs.create_dir_mode(recording_dir(home, id), 448) catch { std.sys.IoError { .. } => return false } }
+    true
+}
+
+/// Makes the folder of a new recording. False when anything has that id already: then nothing is touched.
+pub fn claim_recording(home: str, id: str) -> bool needs { std.sys.Fs } {
+    if !is_note_id(id) || !kept_audio(home, id).is_empty() { return false }
+    let _ = std.sys.Fs.make_dir_all(recordings_dir(home)) catch { std.sys.IoError { .. } => return false }
+    // for the user's eyes only
+    std.sys.Fs.create_dir_mode(recording_dir(home, id), 448) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+pub fn save_recording(home: str, r: Recording) -> bool needs { std.sys.Fs } {
+    if !make_recording_dir(home, r.id) { return false }
+    write_text_atomic(std.path.join(recording_dir(home, r.id), "recording.json"), std.json.encode(r))
+}
+
+pub fn load_recording(home: str, id: str) -> Option<Recording> needs { std.sys.Fs } {
+    if !is_note_id(id) { return .None }
+    let raw = std.sys.Fs.read_text(std.path.join(recording_dir(home, id), "recording.json")) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let r = std.json.decode<Recording>(raw) catch { std.json.Bad { .. } => return .None }
+    .Some(r)
+}
+
+pub fn list_recordings(home: str) -> Vec<Recording> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(recordings_dir(home)) catch { std.sys.IoError { .. } => return [] }
+    let out: Vec<Recording> = []
+    for e in entries {
+        if load_recording(home, e.name) is .Some(r) { out.push(r) }
+    }
+    out.sort_by { a, b => std.Ord.cmp(a.id, b.id) }
+    out
+}
+
+/// Changes a recording's record. The writer and the transcriber both do, so it takes the notes lock.
+pub fn edit_recording(home: str, id: str, f: (mut Recording) -> () from { f }) -> bool needs { std.sys.Fs } {
+    with_notes_lock(home) {
+        if load_recording(home, id) is .Some(r) {
+            f(mut r)
+            save_recording(home, r)
+        } else {
+            false
+        }
+    }
+}
+
+/// All audio is on disk. A failure the transcriber already noted stays.
+pub fn seal_recording(home: str, id: str) -> bool needs { std.sys.Fs } {
+    edit_recording(home, id) { r =>
+        r.sealed = true
+        if r.state == "recording" { r.state = "stopped" }
+    }
+}
+
+/// Why a recording isn't done: `state` is failed.
+pub struct NoTranscript {
+    pub state: str
+    pub why: str
+}
+
+pub fn mark_recording(home: str, id: str, end: NoTranscript) -> bool needs { std.sys.Fs } {
+    edit_recording(home, id) { r =>
+        r.state = end.state.clone()
+        r.error = end.why.clone()
+    }
+}
+
+pub fn remove_recording(home: str, id: str) -> bool needs { std.sys.Fs } {
+    if !is_note_id(id) { return false }
+    std.sys.Fs.remove_tree(recording_dir(home, id)) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+/// Held by the process that fills a recording from a file, for as long as that takes.
+pub fn import_lock_path(home: str, id: str) -> str { std.path.join(recording_dir(home, id), "importing.lock") }
+
+/// Removes what an import left behind that was cut off halfway: it has no record yet, and nobody holds its
+/// lock. The user still has the file.
+pub fn clear_cut_off_imports(home: str) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(recordings_dir(home)) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if !is_note_id(e.name) { continue }
+        let begun = std.sys.Fs.exists(import_lock_path(home, e.name)) catch { std.sys.IoError { .. } => false }
+        if !begun || has_record(home, e.name) { continue }
+        let fd = std.sys.Fs.open(import_lock_path(home, e.name), .ReadWriteCreate) catch { std.sys.IoError { .. } => continue }
+        let free = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+        // it may have been finished just before the lock came free
+        if free is .Ok(_) && !has_record(home, e.name) { let _ = remove_recording(home, e.name) }
+        let _ = close_file(move fd)
+    }
+}
+
+/// Also when it can't be read or looked for: then it isn't ours to throw away.
+priv fn has_record(home: str, id: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(std.path.join(recording_dir(home, id), "recording.json")) catch { std.sys.IoError { .. } => true }
+}
+
+/// Removes an import nothing was heard in, and its note when that is `unused`: nothing written in it and no
+/// other recording for it. All under one lock, so a recording that starts meanwhile keeps its note.
+pub fn drop_import(home: str, rec: Recording, unused: bool) -> bool needs { std.sys.Fs } {
+    with_notes_lock(home) {
+        let gone = remove_recording(home, rec.id)
+        for r in list_recordings(home) { if r.note_id == rec.note_id { return gone } }
+        if unused && read_note(home, rec.note_id) is .Found(n) {
+            if n.is_blank() { return remove_note_file(home, n.id) && gone }
+        }
+        gone
+    }
+}
+
+/// A 16 kHz 16-bit WAV header. Its sizes are open-ended while recording; players and Recor read to
+/// the end of the file.
+priv fn wav_header(data_len: u32, channels: u16) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(WAV_HEADER)
+    b.push_str("RIFF")
+    b.push_u32_le(if data_len > 4294967295u32 - 36 { 4294967295u32 } else { data_len + 36 })
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(channels)
+    b.push_u32_le(16000)
+    b.push_u32_le(32000 * channels.to_u32())
+    b.push_u16_le(2 * channels)
+    b.push_u16_le(16)
+    b.push_str("data")
+    b.push_u32_le(data_len)
+    b
+}
+
+/// Writes samples to a channel's file from sample `at` on. After a failure part of them can be on disk;
+/// writing the same samples to the same place again is safe.
+pub fn write_channel(home: str, id: str, ch: u64, at: u64, pcm: [f32]) -> bool needs { std.sys.Fs } {
+    if pcm.is_empty() { return true }
+    let b = if at == 0 { wav_header(4294967295u32, 1) } else { std.bytes.Bytes.with_capacity(pcm.len() * 2) }
+    for v in pcm { push_sample(mut b, v) }
+    let fd = std.sys.Fs.open(channel_path(home, id, ch), .ReadWriteCreate) catch { std.sys.IoError { .. } => return false }
+    let ok = write_from(fd, if at == 0 { 0 } else { WAV_HEADER + at * 2 }, b.view_of())
+    close_file(move fd) && ok
+}
+
+priv fn push_sample(mut b: std.bytes.Bytes, v: f32) {
+    let s = std.f32.round(std.f32.clamp(v, -1.0f32, 1.0f32) * 32767.0f32).to_i32()
+    b.push_u16_le(if s < 0 { (s + 65536).to_u16() } else { s.to_u16() })
+}
+
+/// Both sides of a recording in one WAV file: the microphone more to the left, the Mac's sound more to the
+/// right. A recording of one side only is mono.
+pub fn join_channels(home: str, id: str, path: str) -> bool needs { std.sys.Fs } fails { CannotRead } {
+    let sizes: [u64; 2] = [channel_samples(home, id, REC_MIC)?, channel_samples(home, id, REC_SYS)?]
+    let total = std.num.max(sizes[0], sizes[1])
+    let both = sizes[0] > 0 && sizes[1] > 0
+    let width: u64 = if both { 4 } else { 2 }
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch { std.sys.IoError { .. } => return false }
+    let len = std.num.min(total * width, 4294967000u64).to_u32()
+    let ok = write_from(fd, 0, wav_header(len, if both { 2 } else { 1 }).view_of())
+    let broken = ""
+    let at: u64 = 0
+    while ok && broken.is_empty() && at < total {
+        let part: Vec<Vec<f32>> = []
+        for ch in 0u64..2 {
+            match (try read_channel(home, id, ch, at, 160000)) {
+                .Ok(pcm) => part.push(pcm)
+                .Err(e) => { broken = e.why.clone(); part.push([]) }
+            }
+        }
+        let n = std.num.max(part[0].len(), part[1].len())
+        if n == 0 { break }
+        let b = std.bytes.Bytes.with_capacity(n * width)
+        for i in 0u64..n {
+            let me = if i < part[0].len() { part[0][i] } else { 0.0f32 }
+            let other = if i < part[1].len() { part[1][i] } else { 0.0f32 }
+            if both {
+                push_sample(mut b, me * 0.7f32 + other * 0.3f32)
+                push_sample(mut b, me * 0.3f32 + other * 0.7f32)
+            } else {
+                push_sample(mut b, me + other)
+            }
+        }
+        ok = write_from(fd, WAV_HEADER + at * width, b.view_of())
+        at += n
+    }
+    let closed = close_file(move fd)
+    if !broken.is_empty() { fail CannotRead { why: broken } }
+    ok && closed
+}
+
+/// The audio kept of a transcribed recording, or "".
+pub fn kept_audio(home: str, id: str) -> str needs { std.sys.Fs } {
+    if !is_note_id(id) { return "" }
+    for ext in ["m4a", "wav"] {
+        let path = std.path.join(audio_dir(home), "$id.$ext")
+        if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } { return path }
+    }
+    ""
+}
+
+/// Every audio file of a note: the kept ones, and the files as recorded of what hasn't been put away yet.
+pub fn note_audio(home: str, note: MeetingNote) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for r in note.recordings {
+        let path = kept_audio(home, r.id)
+        if !path.is_empty() { out.push(path) }
+    }
+    for r in list_recordings(home) {
+        if r.note_id != note.id || !r.sealed || !kept_audio(home, r.id).is_empty() { continue }
+        for ch in 0u64..2 {
+            let path = channel_path(home, r.id, ch)
+            if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } { out.push(path) }
+        }
+    }
+    out
+}
+
+priv fn write_from(fd: std.os.Fd, at: u64, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let done: u64 = 0
+    while done < bytes.len() {
+        let n = std.sys.Fs.write_at(fd, at + done, bytes[done..bytes.len()]) catch { std.sys.IoError { .. } => return false }
+        if n == 0 { return false }
+        done += n
+    }
+    true
+}
+
+/// Puts the real length in the header once a channel is complete, for other players.
+pub fn seal_channel(home: str, id: str, ch: u64) -> bool needs { std.sys.Fs } {
+    let n = channel_samples(home, id, ch) catch { CannotRead { .. } => return false }
+    if n == 0 || n * 2 > 4294967000u64 { return true }
+    let fd = std.sys.Fs.open(channel_path(home, id, ch), .ReadWriteCreate) catch { std.sys.IoError { .. } => return false }
+    let ok = write_from(fd, 0, wav_header((n * 2).to_u32(), 1).view_of())
+    close_file(move fd) && ok
+}
+
+/// How many samples a channel has; 0 when it was never captured.
+pub fn channel_samples(home: str, id: str, ch: u64) -> u64 needs { std.sys.Fs } fails { CannotRead } {
+    let path = channel_path(home, id, ch)
+    let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => fail CannotRead { why: path } }
+    if !there { return 0 }
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => fail CannotRead { why: path } }
+    let size = try std.sys.Fs.size(fd)
+    let _ = close_file(move fd)
+    match size {
+        .Ok(n) => if n > WAV_HEADER { (n - WAV_HEADER) / 2 } else { 0 }
+        .Err(_) => fail CannotRead { why: path }
+    }
+}
+
+/// Up to `max` samples of a channel from sample `from` on; none only at its end.
+pub fn read_channel(home: str, id: str, ch: u64, r#from: u64, max: u64) -> Vec<f32> needs { std.sys.Fs } fails { CannotRead } {
+    let have = channel_samples(home, id, ch)?
+    if r#from >= have { return [] }
+    let want = std.num.min(max, have - r#from) * 2
+    let path = channel_path(home, id, ch)
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => fail CannotRead { why: path } }
+    let b = std.bytes.Bytes.with_capacity(want)
+    let at = WAV_HEADER + r#from * 2
+    while b.len() < want {
+        let n = std.sys.Fs.read_at(fd, at + b.len(), want - b.len(), mut b) catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0 { break }
+    }
+    let _ = close_file(move fd)
+    if b.len() < want { fail CannotRead { why: path } }
+    let raw = b.view_of()
+    let out = Vec.with_capacity<f32>(raw.len() / 2)
+    for i in 0u64..raw.len() / 2 {
+        let u = raw[i * 2].to_i32() | (raw[i * 2 + 1].to_i32() << 8)
+        out.push((if u >= 32768 { u - 65536 } else { u }).to_f32() / 32768.0f32)
+    }
+    out
+}
+
+/// Joins sentences of one speaker that follow each other closely into paragraphs, in time order.
+pub fn merge_lines(lines: [TranscriptLine]) -> Vec<TranscriptLine> {
+    let sorted: Vec<TranscriptLine> = []
+    for l in lines { sorted.push(l.clone()) }
+    sorted.sort_by { a, b => std.Ord.cmp((a.start_sec * 1000.0f32).to_i64(), (b.start_sec * 1000.0f32).to_i64()) }
+    let out: Vec<TranscriptLine> = []
+    for l in sorted {
+        if !out.is_empty() {
+            let k = out.len() - 1
+            if out[k].speaker == l.speaker && out[k].language == l.language && l.start_sec - out[k].end_sec < 2.5f32 && out[k].text.len() + l.text.len() < 320 {
+                out[k].text.push(" ${l.text}")
+                out[k].end_sec = l.end_sec
+                continue
+            }
+        }
+        out.push(l.clone())
+    }
+    out
+}
+
+/// Whether a detected language is believable. `expected` holds the likely ones; another needs to be near certain.
+pub fn choose_language(best_expected: Option<(str, f32)>, best_any: Option<(str, f32)>) -> str {
+    if best_any is .Some(any) {
+        if best_expected is .Some(ex) {
+            if any.0 != ex.0 && any.1 > 0.85f32 { return any.0.clone() }
+            return ex.0.clone()
+        }
+        return any.0.clone()
+    }
+    "en"
+}

@@ -1,0 +1,570 @@
+namespace tinyasr
+
+// Zapformer (`arch=1`, e.g. nl-sv-no-da-is-af.tzf) encoder in pure Blood.
+
+priv const ZAP_FW: u64 = 19
+priv const ZAP_C3: u64 = 128
+priv const ZAP_FREQS: u64 = 64
+
+@derive(Copy)
+priv struct RmsNorm {
+    pub scale: f32
+    pub eps2: f32
+}
+
+priv fn RmsNorm.load(w: Tensors, k: str) -> RmsNorm fails { ModelError } {
+    let scale = w.scalar("$k.scale")?
+    let eps = w.scalar("$k.eps")?
+    let eps2 = std.f32.max(eps * eps, 1e-12f32)
+    RmsNorm { scale, eps2 }
+}
+
+priv fn RmsNorm.apply(rn: RmsNorm, mut x: [f32], d: u64) {
+    let inv_d = 1.0f32 / d.to_f32()
+    let rows = x.len() / d
+    for r in 0u64..rows {
+        let off = r * d
+        let ss = 0.0f32
+        for c in 0u64..d { ss += x[off + c] * x[off + c] }
+        let mult = rn.scale / std.f32.sqrt(ss * inv_d + rn.eps2)
+        for c in 0u64..d { x[off + c] *= mult }
+    }
+}
+
+@derive(Copy)
+priv struct CausalSeqNorm {
+    pub scale: f32
+    pub offset: f32
+    pub ballast_frames: f32
+    pub ballast_sum: f32
+}
+
+priv fn CausalSeqNorm.load(w: Tensors, k: str) -> CausalSeqNorm fails { ModelError } {
+    let scale = w.scalar("$k.scale")?
+    let offset = w.scalar("$k.offset")?
+    let ballast_rms = w.scalar("$k.ballast_rms")?
+    let bf_raw = w.scalar("$k.ballast_frames")?
+    let ballast_frames = 100.0f32 * abs_f32(bf_raw)
+    let ballast_sum = ballast_frames * ballast_rms * ballast_rms
+    CausalSeqNorm { scale, offset, ballast_frames, ballast_sum }
+}
+
+priv fn CausalSeqNorm.apply(cn: CausalSeqNorm, mut x: [f32], d: u64) {
+    let inv_d = 1.0f32 / d.to_f32()
+    let run = cn.ballast_sum
+    let rows = x.len() / d
+    for t in 0u64..rows {
+        let off = t * d
+        let ss = 0.0f32
+        for c in 0u64..d { ss += x[off + c] * x[off + c] }
+        run += ss * inv_d
+        let len = cn.ballast_frames + (t + 1).to_f32()
+        let denom = std.f32.max(run, 1e-12f32)
+        let mult = cn.scale * std.f32.sqrt(len / denom) + cn.offset
+        for c in 0u64..d { x[off + c] *= mult }
+    }
+}
+
+priv fn zap_conv3_swash(
+    x: [f32], t: u64, f: u64, cin: u64, lin: Linear, st: u64, sf: u64, pf: u64, pad: u64,
+) -> (Vec<f32>, u64, u64) needs { Blas } {
+    let to = (t - 3) / st + 1
+    let fo = (f + 2 * pf - 3) / sf + 1
+    let n = lin.out_dim()
+    let col = Vec.filled<f32>(to * fo * 9 * cin, 0.0f32)
+    for i in 0u64..to {
+        for j in 0u64..fo {
+            let row_off = (i * fo + j) * 9 * cin
+            for a in 0u64..3 {
+                for b in 0u64..3 {
+                    let tt = i * st + a
+                    let ff = (j * sf + b).to_i64() - pf.to_i64()
+                    if ff >= 0 && ff.to_u64() < f {
+                        let s0 = (tt * f + ff.to_u64()) * cin
+                        let d0 = row_off + (a * 3 + b) * cin
+                        for c in 0u64..cin { col[d0 + c] = x[s0 + c] }
+                    }
+                }
+            }
+        }
+    }
+    let yb = lin.apply(col.view_of(), to * fo)
+    swash_inplace(mut yb.items.slice_mut(0, yb.len()))
+    if pad == 0 { return (yb, to, fo) }
+    let y = Vec.filled<f32>((to + 2 * pad) * fo * n, 0.0f32)
+    let off = pad * fo * n
+    for i in 0u64..yb.len() { y[off + i] = yb[i] }
+    (y, to, fo)
+}
+
+priv struct ZapEmbed {
+    pub c0: Linear
+    pub c1: Linear
+    pub c2: Linear
+    pub dw_w: Vec<f32>
+    pub dw_b: Vec<f32>
+    pub pw1: Linear
+    pub pw2: Linear
+    pub out: Linear
+}
+
+priv fn ZapEmbed.load(w: Tensors, d0: u64) -> ZapEmbed fails { ModelError } {
+    let ok = ZAP_FW * ZAP_C3
+    let ow = w.mat_f32("encoder_embed.out.weight", d0, ok)?
+    let ow_perm = Vec.with_capacity<f32>(d0 * ok)
+    for j in 0u64..d0 {
+        for p in 0u64..ok {
+            let src_p = (p % ZAP_C3) * ZAP_FW + p / ZAP_C3
+            ow_perm.push(ow[j * ok + src_p])
+        }
+    }
+    let pw1 = w.linear("encoder_embed.convnext.pointwise_conv1", true, 0, ZAP_C3)?
+    ZapEmbed {
+        c0: w.conv_linear("encoder_embed.conv.0", 16, 1)?
+        c1: w.conv_linear("encoder_embed.conv.3", 64, 16)?
+        c2: w.conv_linear("encoder_embed.conv.5", ZAP_C3, 64)?
+        dw_w: transpose_2d(w.vec_f32("encoder_embed.convnext.depthwise_conv.weight", ZAP_C3 * 49)?.view_of(), ZAP_C3, 49)
+        dw_b: w.vec_f32("encoder_embed.convnext.depthwise_conv.bias", ZAP_C3)?
+        pw2: w.linear("encoder_embed.convnext.pointwise_conv2", true, ZAP_C3, pw1.out_dim())?
+        pw1,
+        out: Linear { w: Weight.F32 { data: ow_perm, n: d0, k: ok }, bias: w.vec_f32("encoder_embed.out.bias", d0)? }
+    }
+}
+
+priv fn ZapEmbed.forward(emb: ZapEmbed, feats: [f32], t: u64) -> (Vec<f32>, u64) needs { Blas } {
+    let (x0, t0, f0) = zap_conv3_swash(feats, t, 80, 1, emb.c0, 1, 1, 1, 0)
+    let (x1, t1, f1) = zap_conv3_swash(x0.view_of(), t0, f0, 16, emb.c1, 2, 2, 0, 0)
+    let (rows, tc, _) = zap_conv3_swash(x1.view_of(), t1, f1, 64, emb.c2, 1, 2, 0, 3)
+
+    let row = ZAP_FW * ZAP_C3
+    let y = Vec.filled<f32>(tc * row, 0.0f32)
+    for i in 0u64..tc {
+        for f in 0u64..ZAP_FW {
+            let aoff = i * row + f * ZAP_C3
+            for c in 0u64..ZAP_C3 { y[aoff + c] = emb.dw_b[c] }
+            let f0 = if f < 3 { 3 - f } else { 0u64 }
+            let f1 = std.num.min(7u64, ZAP_FW + 3 - f)
+            for dt in 0u64..7 {
+                for df in f0..f1 {
+                    let ff = f + df - 3
+                    let woff = (dt * 7 + df) * ZAP_C3
+                    let roff = (i + dt) * row + ff * ZAP_C3
+                    for c in 0u64..ZAP_C3 { y[aoff + c] += emb.dw_w[woff + c] * rows[roff + c] }
+                }
+            }
+        }
+    }
+    let h = emb.pw1.apply(y.view_of(), tc * ZAP_FW)
+    swash_inplace(mut h.items.slice_mut(0, h.len()))
+    let zb = emb.pw2.apply(h.view_of(), tc * ZAP_FW)
+    add_inplace(mut zb.items.slice_mut(0, zb.len()), rows.view_of()[3 * row..(3 + tc) * row])
+    let out = emb.out.apply(zb.view_of(), tc)
+    for i in 0u64..out.len() { out[i] *= 0.15f32 }
+    (out, tc)
+}
+
+priv fn angular_freq_basis(t: u64) -> Vec<f32> {
+    let low = 0.001
+    let lo = std.f64.ln(low)
+    let hi = std.f64.ln(1.0 + low)
+    let freqs = Vec.filled<f64>(ZAP_FREQS, 0.0)
+    for k in 1u64..ZAP_FREQS {
+        let a = lo + (hi - lo) * k.to_f64() / (ZAP_FREQS - 1).to_f64()
+        freqs[k] = std.f64.PI * (std.f64.exp(a) - low)
+    }
+    let wl = Vec.filled<f64>(ZAP_FREQS, 0.0)
+    let wr = Vec.filled<f64>(ZAP_FREQS, 0.0)
+    let sf = Vec.filled<f64>(ZAP_FREQS, 0.0)
+    for k in 0u64..ZAP_FREQS {
+        wl[k] = if k == 0 { freqs[1] - freqs[0] } else { freqs[k] - freqs[k - 1] }
+        wr[k] = if k + 1 == ZAP_FREQS { freqs[ZAP_FREQS - 1] - freqs[ZAP_FREQS - 2] } else { freqs[k + 1] - freqs[k] }
+        sf[k] = 0.5 * (wl[k] + wr[k])
+    }
+    let n_lags = 2 * t - 1
+    let nf2 = 2 * ZAP_FREQS
+    let basis = Vec.filled<f32>(n_lags * nf2, 0.0f32)
+    let zero_idx = t - 1
+    for k in 0u64..ZAP_FREQS { basis[zero_idx * nf2 + k] = 1.0f32 }
+    for d in 1u64..t {
+        let dt = d.to_f64()
+        let t2 = dt * dt
+        let pos_off = (zero_idx + d) * nf2
+        let neg_off = (zero_idx - d) * nf2
+        for k in 0u64..ZAP_FREQS {
+            let c = freqs[k]
+            let ang = c * dt
+            let ang_r = (c - wr[k]) * dt
+            let ang_l = (c + wl[k]) * dt
+            let inv_sf = 1.0 / sf[k]
+            let re = (((std.f64.cos(ang) - std.f64.cos(ang_r)) / (wr[k] * t2) + (std.f64.cos(ang) - std.f64.cos(ang_l)) / (wl[k] * t2)) * inv_sf).to_f32()
+            let im = (((std.f64.sin(ang) - std.f64.sin(ang_r)) / (wr[k] * t2) + (std.f64.sin(ang) - std.f64.sin(ang_l)) / (wl[k] * t2)) * inv_sf).to_f32()
+            basis[pos_off + k] = re
+            basis[pos_off + ZAP_FREQS + k] = im
+            basis[neg_off + k] = re
+            basis[neg_off + ZAP_FREQS + k] = -im
+        }
+    }
+    basis
+}
+
+priv struct ZapFfn {
+    pub in_proj: Linear
+    pub out_proj: Linear
+}
+
+priv fn ZapFfn.load(w: Tensors, p: str, dim: u64) -> ZapFfn fails { ModelError } {
+    let in_proj = w.linear("$p.in_proj", true, 0, dim)?
+    let out_proj = w.linear("$p.out_proj", true, dim, in_proj.out_dim())?
+    ZapFfn { in_proj, out_proj }
+}
+
+priv fn ZapFfn.forward(ff: ZapFfn, x: [f32], t: u64) -> Vec<f32> needs { Blas } {
+    let h = ff.in_proj.apply(x, t)
+    silu_inplace(mut h.items.slice_mut(0, h.len()))
+    ff.out_proj.apply(h.view_of(), t)
+}
+
+priv struct ZapConv {
+    pub in_proj: Linear
+    pub dw_w: Vec<f32> // kernel x dim
+    pub wm_w: Vec<f32> // dim
+    pub out_proj: Linear
+    pub dim: u64
+    pub kernel: u64
+}
+
+priv fn ZapConv.load(w: Tensors, p: str, dim: u64, kernel: u64) -> ZapConv fails { ModelError } {
+    ZapConv {
+        in_proj: w.linear("$p.in_proj", true, 2 * dim, dim)?
+        dw_w: transpose_2d(w.vec_f32("$p.depthwise_conv.weight", dim * kernel)?.view_of(), dim, kernel)
+        wm_w: w.vec_f32("$p.weighted_mean.weights", dim)?
+        out_proj: w.linear("$p.out_proj", true, dim, dim)?
+        dim, kernel,
+    }
+}
+
+priv fn ZapConv.forward(cv: ZapConv, x: [f32], t: u64) -> Vec<f32> needs { Blas } {
+    let d = cv.dim
+    let k = cv.kernel
+    let left_pad = k - 1
+    let xs = Vec.with_capacity<f32>(x.len())
+    for v in x { xs.push(v * 3.0f32) }
+    let xy = cv.in_proj.apply(xs.view_of(), t)
+    let x_part = Vec.filled<f32>(t * d, 0.0f32)
+    let y_gate = Vec.filled<f32>(t * d, 0.0f32)
+    for i in 0u64..t {
+        let s = i * 2 * d
+        let o = i * d
+        for c in 0u64..d {
+            x_part[o + c] = xy[s + c]
+            y_gate[o + c] = xy[s + d + c]
+        }
+    }
+    sigmoid_inplace(mut y_gate.items.slice_mut(0, y_gate.len()))
+    let h = Vec.filled<f32>(t * d, 0.0f32)
+    let cumsum = Vec.filled<f32>(d, 0.0f32)
+    for i in 0u64..t {
+        let o = i * d
+        for c in 0u64..d { cumsum[c] += x_part[o + c] }
+        let inv_n = 1.0f32 / (i + 1).to_f32()
+        let j0 = if left_pad > i { left_pad - i } else { 0u64 }
+        for j in j0..k {
+            let ti = i + j - left_pad
+            let woff = j * d
+            let xoff = ti * d
+            for c in 0u64..d { h[o + c] += cv.dw_w[woff + c] * x_part[xoff + c] }
+        }
+        for c in 0u64..d {
+            h[o + c] = (h[o + c] + cumsum[c] * inv_n * cv.wm_w[c]) * y_gate[o + c]
+        }
+    }
+    silu_inplace(mut h.items.slice_mut(0, h.len()))
+    cv.out_proj.apply(h.view_of(), t)
+}
+
+priv struct ZapAttn {
+    pub in_norm: RmsNorm
+    pub qkp_in_proj: Linear
+    pub rel_w: Vec<f32>
+    pub vg_in_proj: Linear
+    pub wm_w: Vec<f32>
+    pub out_proj: Linear
+    pub heads: u64
+    pub qd: u64
+    pub pd: u64
+    pub vd: u64
+}
+
+priv fn ZapAttn.load(w: Tensors, p: str, dim: u64, heads: u64, qd: u64, pd: u64, vd: u64) -> ZapAttn fails { ModelError } {
+    let nf2 = 2 * ZAP_FREQS
+    ZapAttn {
+        in_norm: RmsNorm.load(w, "$p.in_norm")?
+        qkp_in_proj: w.linear("$p.qkp_in_proj", true, heads * (2 * qd + pd), dim)?
+        rel_w: w.vec_f32("$p.rel_pos.weight", heads * pd * nf2)?
+        vg_in_proj: w.linear("$p.vg_in_proj", true, 3 * heads * vd, dim)?
+        wm_w: w.vec_f32("$p.weighted_mean.weights", heads * vd)?
+        out_proj: w.linear("$p.out_proj", true, dim, heads * vd)?
+        heads, qd, pd, vd,
+    }
+}
+
+priv fn ZapAttn.forward(
+    za: ZapAttn, x_qkp: [f32], x_vg: [f32], t: u64, dim: u64,
+    basis: [f32], chunk_s: u64, left_chunks: u64,
+) -> Vec<f32> needs { Blas } {
+    let h = za.heads
+    let qd = za.qd
+    let pd = za.pd
+    let vd = za.vd
+    let qdim = h * qd
+    let vdim = h * vd
+    let qkp_dim = 2 * qdim + h * pd
+    let n_lags = 2 * t - 1
+    let nf2 = 2 * ZAP_FREQS
+
+    let xq = Vec.with_capacity<f32>(x_qkp.len())
+    for v in x_qkp { xq.push(v) }
+    za.in_norm.apply(mut xq.items.slice_mut(0, xq.len()), dim)
+    let qkp = za.qkp_in_proj.apply(xq.view_of(), t)
+
+    // rwb = rel_w (h*pd x nf2) @ basis (n_lags x nf2)^T -> (h*pd x n_lags)
+    let rwb = gemm_nt(za.rel_w.view_of(), basis, h * pd, n_lags, nf2)
+
+    let vg = za.vg_in_proj.apply(x_vg, t)
+    let v_all = Vec.filled<f32>(t * vdim, 0.0f32)
+    let g_in = Vec.filled<f32>(t * vdim, 0.0f32)
+    let g_out = Vec.filled<f32>(t * vdim, 0.0f32)
+    for i in 0u64..t {
+        let s = i * 3 * vdim
+        let o = i * vdim
+        for c in 0u64..vdim {
+            v_all[o + c] = vg[s + c]
+            g_in[o + c] = vg[s + vdim + c]
+            g_out[o + c] = vg[s + 2 * vdim + c]
+        }
+    }
+    sigmoid_inplace(mut g_in.items.slice_mut(0, g_in.len()))
+    sigmoid_inplace(mut g_out.items.slice_mut(0, g_out.len()))
+    for i in 0u64..(t * vdim) { v_all[i] *= g_in[i] }
+
+    let wm = Vec.filled<f32>(t * vdim, 0.0f32)
+    let cumsum = Vec.filled<f32>(vdim, 0.0f32)
+    for i in 0u64..t {
+        let o = i * vdim
+        let inv_n = 1.0f32 / (i + 1).to_f32()
+        for c in 0u64..vdim {
+            cumsum[c] += v_all[o + c]
+            wm[o + c] = cumsum[c] * inv_n * za.wm_w[c]
+        }
+    }
+
+    let k_scale = 1.0f32 / std.f32.sqrt(qd.to_f32())
+    let out_v = Vec.filled<f32>(t * vdim, 0.0f32)
+    let qh = Vec.filled<f32>(t * qd, 0.0f32)
+    let ph = Vec.filled<f32>(t * pd, 0.0f32)
+
+    for hi in 0u64..h {
+        for i in 0u64..t {
+            let row = i * qkp_dim
+            for c in 0u64..qd { qh[i * qd + c] = qkp[row + hi * qd + c] * k_scale }
+            for c in 0u64..pd { ph[i * pd + c] = qkp[row + 2 * qdim + hi * pd + c] }
+        }
+        let scores = gemm_attn_qk(qh.view_of(), t, qkp.view_of(), t, qd, qkp_dim, qdim + hi * qd)
+        let rwb_h = rwb.view_of()[hi * pd * n_lags..(hi + 1) * pd * n_lags]
+        let pos_all = gemm_nn(ph.view_of(), rwb_h, t, n_lags, pd)
+
+        for i in 0u64..t {
+            let s_off = i * t
+            let p_off = i * n_lags + (t - 1 - i)
+            let lo_j: u64 = 0
+            let hi_j = t
+            if chunk_s > 0 {
+                let tc = i / chunk_s
+                let lo_c = if tc > left_chunks { tc - left_chunks } else { 0u64 }
+                lo_j = lo_c * chunk_s
+                hi_j = std.num.min((tc + 1) * chunk_s, t)
+            }
+            if lo_j == 0 && hi_j == t {
+                for j in 0u64..t { scores[s_off + j] += pos_all[p_off + j] }
+            } else {
+                for j in 0u64..t {
+                    if j < lo_j || j >= hi_j {
+                        scores[s_off + j] = -1000.0f32
+                    } else {
+                        scores[s_off + j] += pos_all[p_off + j]
+                    }
+                }
+            }
+            softmax_inplace(mut scores.items.slice_mut(s_off, s_off + t))
+        }
+        let oh = gemm_attn_wv(scores.view_of(), t, t, v_all.view_of(), vd, vdim, hi * vd)
+        for i in 0u64..t {
+            let dst = i * vdim + hi * vd
+            let src = i * vd
+            for c in 0u64..vd { out_v[dst + c] = oh[src + c] }
+        }
+    }
+
+    for i in 0u64..(t * vdim) {
+        out_v[i] = (out_v[i] + wm[i]) * g_out[i]
+    }
+    za.out_proj.apply(out_v.view_of(), t)
+}
+
+priv struct ZapLayer {
+    pub ff1: ZapFfn
+    pub attn: ZapAttn
+    pub has_conv: bool
+    pub conv: Option<ZapConv>
+    pub ff2: Option<ZapFfn>
+    pub norm: CausalSeqNorm
+}
+
+priv fn ZapLayer.forward(
+    zl: ZapLayer, mut src: [f32], t: u64, dim: u64, basis: [f32], chunk_s: u64, left_chunks: u64,
+) needs { Blas } {
+    let orig = Vec.with_capacity<f32>(src.len())
+    for v in src { orig.push(v) }
+    let f1 = zl.ff1.forward(src, t)
+    add_inplace(mut src, f1.view_of())
+    let sa = zl.attn.forward(orig.view_of(), src, t, dim, basis, chunk_s, left_chunks)
+    add_inplace(mut src, sa.view_of())
+    if zl.conv is .Some(cv) {
+        let cv_out = cv.forward(src, t)
+        add_inplace(mut src, cv_out.view_of())
+    }
+    if zl.ff2 is .Some(f2) {
+        let f2_out = f2.forward(src, t)
+        add_inplace(mut src, f2_out.view_of())
+    }
+    for i in 0u64..src.len() {
+        let o = orig[i]
+        src[i] = o + 0.25f32 * (src[i] - o)
+    }
+    zl.norm.apply(mut src, dim)
+    for i in 0u64..src.len() {
+        src[i] = std.f32.clamp(src[i], -5.0f32, 5.0f32)
+    }
+}
+
+priv struct ZapStack {
+    pub ds: u64
+    pub dim: u64
+    pub proj: Linear
+    pub proj_t: Linear
+    pub input_scale: f32
+    pub residual_scales: Vec<f32>
+    pub layers: Vec<ZapLayer>
+}
+
+priv fn ZapStack.forward(
+    zs: ZapStack, mut x_full: [f32], t_pad: u64, d0: u64, chunk_size: u64, left_chunks: u64,
+) needs { Blas } {
+    let t = t_pad / zs.ds
+    let dim = zs.dim
+    let chunk_s = if chunk_size >= zs.ds { chunk_size / zs.ds } else { 0u64 }
+    let src = zs.proj.apply(x_full, t)
+    let bypass = Vec.filled<f32>(t * dim, 0.0f32)
+    let r0 = zs.residual_scales[0]
+    let isc = zs.input_scale
+    for i in 0u64..(t * dim) {
+        bypass[i] = r0 * src[i]
+        src[i] *= isc
+    }
+    let basis = angular_freq_basis(t)
+    for l in 0u64..zs.layers.len() {
+        zs.layers[l].forward(mut src.items.slice_mut(0, src.len()), t, dim, basis.view_of(), chunk_s, left_chunks)
+        let rl = zs.residual_scales[l + 1]
+        for i in 0u64..(t * dim) { bypass[i] += rl * src[i] }
+    }
+    let delta = zs.proj_t.apply(bypass.view_of(), t)
+    add_inplace(mut x_full, delta.view_of())
+}
+
+pub struct ZapEncoder {
+    embed: ZapEmbed
+    stacks: Vec<ZapStack>
+    out_norm: RmsNorm
+    pub d0: u64
+    pub enc_dim: u64
+    ds_max: u64
+    out_ds: u64
+}
+
+pub fn ZapEncoder.load(w: Tensors) -> ZapEncoder fails { ModelError } {
+    let ns = w.cfg_u64("n_stacks", 1, 16)?
+    let d0 = w.cfg_u64("encoder_dim.0", 4, 4096)?
+    let out_ds = if w.cfg_opt("output_downsampling_factor").is_some() {
+        w.cfg_u64("output_downsampling_factor", 1, 16)?
+    } else {
+        2u64
+    }
+    let enc_dim = d0 * out_ds
+    let stacks: Vec<ZapStack> = []
+    let ds_max: u64 = 1
+    for s in 0u64..ns {
+        let dim = w.cfg_u64("encoder_dim.$s", 4, 4096)?
+        let nl = w.cfg_u64("num_encoder_layers.$s", 1, 64)?
+        let ds = w.cfg_u64("downsampling_factor.$s", 1, 64)?
+        let heads = w.cfg_u64("num_heads.$s", 1, 64)?
+        let qd = w.cfg_u64("query_head_dim.$s", 1, 1024)?
+        let vd = w.cfg_u64("value_head_dim.$s", 1, 1024)?
+        let pd = w.cfg_u64("pos_head_dim.$s", 1, 1024)?
+        let kernel = w.cfg_u64("cnn_module_kernel.$s", 0, 255)?
+        if ds > ds_max { ds_max = ds }
+
+        let base = "encoder.encoders.$s"
+        let full_dim = d0 * ds
+        let pw_f32 = w.mat_f32("$base.proj.weight", dim, full_dim)?
+        let pwt_f32 = transpose_2d(pw_f32.view_of(), dim, full_dim)
+        let proj = Linear { w: Weight.F32 { data: pw_f32, n: dim, k: full_dim }, bias: [] }
+        let proj_t = Linear { w: Weight.F32 { data: pwt_f32, n: full_dim, k: dim }, bias: [] }
+
+        let input_scale = w.scalar("$base.input_scale")?
+        let residual_scales = w.vec_f32("$base.residual_scales", nl + 1)?
+        let layers: Vec<ZapLayer> = []
+        for l in 0u64..nl {
+            let p = "$base.layers.$l"
+            let ff1 = ZapFfn.load(w, "$p.feed_forward1", dim)?
+            let attn = ZapAttn.load(w, "$p.self_attn", dim, heads, qd, pd, vd)?
+            let conv: Option<ZapConv> = if kernel > 0 { .Some(ZapConv.load(w, "$p.conv_module", dim, kernel)?) } else { .None }
+            let ff2: Option<ZapFfn> = if kernel > 0 { .Some(ZapFfn.load(w, "$p.feed_forward2", dim)?) } else { .None }
+            let norm = CausalSeqNorm.load(w, "$p.norm")?
+            layers.push(ZapLayer { ff1, attn, has_conv: kernel > 0, conv, ff2, norm })
+        }
+        stacks.push(ZapStack { ds, dim, proj, proj_t, input_scale, residual_scales, layers })
+    }
+    if ds_max % out_ds != 0 { fail ModelError { msg: "the model's downsampling factors don't fit together" } }
+    let out_norm = RmsNorm.load(w, "encoder.out_norm")?
+    let embed = ZapEmbed.load(w, d0)?
+    ZapEncoder { embed, stacks, out_norm, d0, enc_dim, ds_max, out_ds }
+}
+
+pub fn ZapEncoder.encode(
+    ze: ZapEncoder, feats: [f32], t: u64, lang_vec: [f32], chunk_size: u64, left_frames: u64,
+) -> (Vec<f32>, u64) needs { Blas } {
+    if t < 7 || feats.len() < t * 80 || lang_vec.len() != ze.d0 { return ([], 0) }
+    let (e, tc) = ze.embed.forward(feats, t)
+    if tc == 0 { return ([], 0) }
+    let d0 = ze.d0
+    for i in 0u64..tc {
+        let off = i * d0
+        for c in 0u64..d0 { e[off + c] += lang_vec[c] }
+    }
+    let t_pad = ((tc + ze.ds_max - 1) / ze.ds_max) * ze.ds_max
+    if t_pad > tc {
+        let last_off = (tc - 1) * d0
+        for _ in tc..t_pad {
+            for c in 0u64..d0 { e.push(e[last_off + c]) }
+        }
+    }
+    let left_chunks = if chunk_size > 0 { left_frames / chunk_size } else { 0u64 }
+    for st in ze.stacks {
+        st.forward(mut e.items.slice_mut(0, e.len()), t_pad, d0, chunk_size, left_chunks)
+    }
+    let t_out = (tc + ze.out_ds - 1) / ze.out_ds
+    let need_len = t_out * ze.enc_dim
+    if e.len() > need_len { e.truncate(need_len) }
+    ze.out_norm.apply(mut e.items.slice_mut(0, e.len()), ze.enc_dim)
+    (e, t_out)
+}

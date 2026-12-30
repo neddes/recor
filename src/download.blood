@@ -1,0 +1,62 @@
+namespace recor
+
+// Fetching TinyASR's model files. Voice detection and language detection are small and every language needs
+// them, so they come along with any speech model.
+
+priv const MODEL_BASE: str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models"
+
+/// Downloads and unpacks into a file of its own, so two downloads can't get mixed up.
+priv fn fetch_gz(url: str, part: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/bash")
+    cmd.args = [
+        "-c", "set -o pipefail; curl -fsSL \"$1\" | gunzip > \"$2\" || { rm -f \"$2\"; exit 1; }",
+        "recor-download", url.clone(), part.clone(),
+    ]
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return false
+        std.sys.Nonzero { .. } => return false
+    }
+    true
+}
+
+@derive(Copy)
+pub enum ModelKind { Speech, Voice, Language }
+
+/// Whether a model file is complete and readable.
+pub fn model_works(path: str, kind: ModelKind) -> bool needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return false }
+    let ok = match kind {
+        .Speech => { (try tinyasr.Model.from_bytes(move raw)).is_ok() }
+        .Voice => { (try tinyasr.Vad.from_onnx(raw.view_of())).is_ok() }
+        .Language => { (try tinyasr.LidModel.from_bytes(raw.view_of())).is_ok() }
+    }
+    ok
+}
+
+/// Gets one model file. The one in place is only replaced by a download that works.
+priv fn fetch_model(url: str, dest: str, kind: ModelKind) -> str needs { std.sys.Fs, std.sys.Process } {
+    let part = "$dest.${std.perf.now_ns()}.part"
+    if !fetch_gz(url, part) { return "couldn't download $url" }
+    if !model_works(part, kind) {
+        let _ = macui.try_remove_file(part)
+        return "the download of $url is damaged"
+    }
+    if move_file(part, dest) { "" } else { "can't write $dest" }
+}
+
+/// Downloads a speech model and what it needs. Returns what went wrong, or "".
+pub fn download_model(home: str, id: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let url = ""
+    for pk in tinyasr.model_catalog() { if pk.id == id { url = pk.url.clone() } }
+    if url.is_empty() { return "unknown model '$id' (see `recor models list`)" }
+    let _ = std.sys.Fs.make_dir_all(models_dir(home)) catch { std.sys.IoError { .. } => return "can't create ${models_dir(home)}" }
+    if !model_works(vad_file_path(home), .Voice) {
+        let why = fetch_model("$MODEL_BASE/silero_vad.onnx.gz", vad_file_path(home), .Voice)
+        if !why.is_empty() { return why }
+    }
+    if !model_works(lid_file_path(home), .Language) {
+        let why = fetch_model("$MODEL_BASE/tinylid.bin.gz", lid_file_path(home), .Language)
+        if !why.is_empty() { return why }
+    }
+    fetch_model(url, model_file_path(home, id), .Speech)
+}

@@ -1,0 +1,52 @@
+namespace recor
+
+// Dates as notes store and show them: ISO 8601 local time with its offset, e.g. "2026-12-30T09:05:00+01:00".
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `offset`: seconds east of UTC.
+pub fn iso_local(t: std.time.Timestamp, offset: i64) -> str {
+    let local = std.time.Timestamp { ns: t.ns + offset * 1000000000 }
+    let day = std.time.format_rfc3339(local)
+    let away = if offset < 0 { -offset } else { offset }.to_u64()
+    let sign = if offset < 0 { "-" } else { "+" }
+    "${day[0..19]}$sign${two(away / 3600)}:${two(away / 60 % 60)}"
+}
+
+pub fn now_iso() -> str needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let off = std.sys.Clock.zone_offset(t) catch { std.sys.IoError { .. } => 0i64 }
+    iso_local(t, off)
+}
+
+/// "2026-12-30T09:05:07+01:00" -> "20261230-090507", for ids and file names.
+pub fn compact_stamp(iso: str) -> str {
+    if iso.len() < 19 { return "" }
+    "${iso[0..4]}${iso[5..7]}${iso[8..10]}-${iso[11..13]}${iso[14..16]}${iso[17..19]}"
+}
+
+/// "note-20261230-090507-3fa85f642c1b": sorts by time, and `random` (48 bits of it) sets apart what was made
+/// in the same second.
+pub fn new_id(kind: str, iso: str, random: u64) -> str {
+    let out = "$kind-${compact_stamp(iso)}-"
+    for i in 0u64..12 {
+        let d = (random >> (44 - i * 4)) & 15
+        out.push("0123456789abcdef"[d..d + 1])
+    }
+    out
+}
+
+/// "Today, 09:05", "30 Dec, 09:05" or "30 Dec 2025, 09:05", next to `now`. Other text is shown as it is.
+pub fn date_label(iso: str, now: str) -> str {
+    if iso.len() < 16 || now.len() < 16 || iso.byte(4) != 45 || iso.byte(10) != 84 { return iso.clone() }
+    let hm = iso[11..16]
+    if iso[0..10] == now[0..10] { return "Today, $hm" }
+    let names: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let m = std.num.parse_u64(iso[5..7]) catch { std.Malformed { .. } => 0u64
+        std.Overflow { .. } => 0u64
+    }
+    if m < 1 || m > 12 { return iso.clone() }
+    let d = if iso.byte(8) == 48 { iso[9..10] } else { iso[8..10] }
+    if iso[0..4] == now[0..4] { return "$d ${names[m - 1]}, $hm" }
+    "$d ${names[m - 1]} ${iso[0..4]}, $hm"
+}

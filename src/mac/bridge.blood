@@ -1,0 +1,131 @@
+namespace recor
+
+// Recor-specific native macOS FFI symbols (AudioToolbox, CoreMedia, and Recor's @c_fn callbacks).
+// All shared AppKit, QuartzCore, theme, card, pill, hotkey, and IPC logic comes from `macui`.
+
+@repr(C) @derive(Copy)
+pub struct AudioStreamBasicDescription {
+    pub sample_rate: f64 = 16000.0
+    pub format_id: u32 = 1819304813 // 'lpcm'
+    pub format_flags: u32 = 9       // kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked
+    pub bytes_per_packet: u32 = 4
+    pub frames_per_packet: u32 = 1
+    pub bytes_per_frame: u32 = 4
+    pub channels_per_frame: u32 = 1
+    pub bits_per_channel: u32 = 32
+    pub reserved: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct AudioObjectPropertyAddress {
+    pub selector: u32 = 0
+    pub scope: u32 = 0
+    pub element: u32 = 0
+}
+
+pub extern service RecorSys {
+    fn ca_get_prop_u32(
+        obj_id: u32,
+        addr: AudioObjectPropertyAddress,
+        qual_sz: u32,
+        qual: u64,
+        mut data_sz: u32,
+        mut out_val: u32,
+    ) -> i32 = "AudioObjectGetPropertyData"
+    fn ca_get_prop_u64(
+        obj_id: u32, addr: AudioObjectPropertyAddress, qual_sz: u32, qual: u64, mut data_sz: u32, mut out_val: u64,
+    ) -> i32 = "AudioObjectGetPropertyData"
+    fn ca_get_prop_list(
+        obj_id: u32, addr: AudioObjectPropertyAddress, qual_sz: u32, qual: u64, mut data_sz: u32, @ptr mut out: [u32],
+    ) -> i32 = "AudioObjectGetPropertyData"
+    fn ca_get_prop_size(
+        obj_id: u32, addr: AudioObjectPropertyAddress, qual_sz: u32, qual: u64, mut data_sz: u32,
+    ) -> i32 = "AudioObjectGetPropertyDataSize"
+    fn can_capture_screen() -> bool = "CGPreflightScreenCaptureAccess"
+    fn ask_capture_screen() -> bool = "CGRequestScreenCaptureAccess"
+    fn serial_queue(label: std.ffi.CStr, attr: u64) -> u64 = "dispatch_queue_create"
+    fn parent_pid() -> i32 = "getppid"
+    fn cg_window_list(opt: u32, rel_to: u32) -> u64 = "CGWindowListCopyWindowInfo"
+
+    fn aq_new_input(
+        fmt: AudioStreamBasicDescription,
+        cb: u64,
+        user_data: u64,
+        run_loop: u64,
+        run_loop_mode: u64,
+        flags: u32,
+        mut out_queue: u64,
+    ) -> i32 = "AudioQueueNewInput"
+    fn aq_alloc_buf(queue: u64, byte_size: u32, mut out_buf: u64) -> i32 = "AudioQueueAllocateBuffer"
+    fn aq_enqueue_buf(queue: u64, buf: u64, num_pkts: u32, pkt_descs: u64) -> i32 = "AudioQueueEnqueueBuffer"
+    fn aq_start(queue: u64, start_time: u64) -> i32 = "AudioQueueStart"
+    fn aq_stop(queue: u64, immediate: u8) -> i32 = "AudioQueueStop"
+    fn aq_dispose(queue: u64, immediate: u8) -> i32 = "AudioQueueDispose"
+
+    fn timebase(@ptr mut out: [u32]) -> i32 = "mach_timebase_info"
+    fn cm_sample_timing(sbuf: u64, max: i64, @ptr mut out: [u64], needed: u64) -> i32 = "CMSampleBufferGetSampleTimingInfoArray"
+    fn cm_sample_get_data_buf(sbuf: u64) -> u64 = "CMSampleBufferGetDataBuffer"
+    fn cm_block_get_len(bbuf: u64) -> u64 = "CMBlockBufferGetDataLength"
+    fn cm_block_copy_bytes(bbuf: u64, offset: u64, len: u64, @ptr mut dst: [u8]) -> i32 = "CMBlockBufferCopyDataBytes"
+
+    fn peek_f32(@ptr mut dst: [f32], src: u64, byte_len: u64) -> u64 = "memcpy"
+    fn peek_u32(@ptr mut dst: [u32], src: u64, byte_len: u64) -> u64 = "memcpy"
+    fn peek_u64(@ptr mut dst: [u64], src: u64, byte_len: u64) -> u64 = "memcpy"
+
+    @c_symbol("rc_mic_cb") fn mic_cb() -> std.ffi.CFn<fn(u64, u64, u64, u64, u32, u64) -> ()>
+    @c_symbol("rc_sc_content") fn sc_content_cb() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("rc_sc_started") fn sc_started_cb() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("rc_mic_work") fn mic_work_cb() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("rc_sys_work") fn sys_work_cb() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("rc_sc_build") fn sc_build_cb() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("rc_sc_halted") fn sc_halted_cb() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("rc_sc_over") fn sc_over_cb() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("rc_nothing_heard") fn nothing_heard_cb() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("rc_sc_sample") fn sc_sample_cb() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> ()>
+    @c_symbol("rc_sc_stopped") fn sc_stopped_cb() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>
+    @c_symbol("rc_mic_answer") fn mic_answer_cb() -> std.ffi.CFn<fn(u64, bool) -> ()>
+    @c_symbol("rc_mic_answered") fn mic_answered_cb() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("rc_writer") fn writer_cb() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("rc_feed") fn feed_cb() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("rc_transcribe") fn transcribe_cb() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("rc_import") fn import_cb() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("rc_show_transcript") fn show_transcript_cb() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("rc_drag") fn drag_cb() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("rc_recover") fn recover_cb() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("rc_live_refresh") fn live_refresh_cb() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("rc_enhance_bg") fn enhance_bg_cb() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("rc_ask_bg") fn ask_bg_cb() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("rc_ui_refresh") fn ui_refresh_cb() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("rc_wave_draw") fn wave_draw_cb() -> std.ffi.CFn<fn(u64, u64, f64, f64, f64, f64) -> ()>
+    @c_symbol("rc_win_action") fn win_action_cb() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("rc_win_text") fn win_text_cb() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("rc_seg_draw") fn seg_draw_cb() -> std.ffi.CFn<fn(u64, u64, f64, f64, f64, f64) -> ()>
+    @c_symbol("rc_seg_mouse") fn seg_mouse_cb() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("rc_prefs_draw") fn prefs_draw_cb() -> std.ffi.CFn<fn(u64, u64, f64, f64, f64, f64) -> ()>
+    @c_symbol("rc_prefs_mouse") fn prefs_mouse_cb() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("rc_prefs_action") fn prefs_action_cb() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("rc_palette_action") fn palette_action_cb() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("rc_palette_cmd") fn palette_cmd_cb() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> bool>
+    @c_symbol("rc_menu_icon") fn menu_icon_cb() -> std.ffi.CFn<fn(u64, f64, f64, f64, f64) -> bool>
+    @c_symbol("rc_badge_icon") fn badge_icon_cb() -> std.ffi.CFn<fn(u64, f64, f64, f64, f64) -> bool>
+    @c_symbol("rc_menu_fill") fn menu_fill_cb() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("rc_app_action") fn app_action_cb() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("rc_app_start") fn app_start_cb() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("rc_app_may_stop") fn app_may_stop_cb() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("rc_app_stop") fn app_stop_cb() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("rc_app_reopen") fn app_reopen_cb() -> std.ffi.CFn<fn(u64, u64, u64, bool) -> bool>
+    @c_symbol("rc_app_active") fn app_active_cb() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("rc_hotkey") fn hotkey_cb() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("rc_hotkey_run") fn hotkey_run_cb() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("rc_ipc_serve") fn ipc_serve_cb() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("rc_timer_tick") fn timer_tick_cb() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("rc_model_ready") fn model_ready_cb() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("rc_model_dl") fn model_dl_cb() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("rc_pill_draw") fn pill_draw_cb() -> std.ffi.CFn<fn(u64, u64, f64, f64, f64, f64) -> ()>
+    @c_symbol("rc_pill_hover") fn pill_hover_cb() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("rc_pill_click") fn pill_click_cb() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("rc_prompt_draw") fn prompt_draw_cb() -> std.ffi.CFn<fn(u64, u64, f64, f64, f64, f64) -> ()>
+    @c_symbol("rc_prompt_click") fn prompt_click_cb() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("rc_detect_tick") fn detect_tick_cb() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("rc_ipc_main_cmd") fn ipc_main_cmd_cb() -> std.ffi.CFn<fn(u64) -> ()>
+}

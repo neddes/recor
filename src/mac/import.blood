@@ -1,0 +1,239 @@
+namespace recor
+
+// Audio files made elsewhere: dropped on the window, or given to `recor import`. Each becomes a note with a
+// recording of one channel, which then goes the same way as Recor's own recordings.
+
+pub struct Imported {
+    pub note_id: str
+    pub recording_id: str
+}
+
+/// What to import. An empty title is the file's name; an empty language is the one in Settings.
+pub struct ImportReq {
+    pub path: str
+    pub title: str = ""
+    pub lang: str = ""
+}
+
+pub struct NotImported { why: str }
+
+/// A path the WAV reader understands: the file itself, or a copy macOS made of it (`copied`), to be removed
+/// after use. macOS reads M4A, MP3, FLAC, AIFF, CAF, Ogg and Opus, and the sound of MP4 and MOV videos.
+pub struct WavFile {
+    pub path: str
+    pub copied: bool
+}
+
+/// `copy` is where the copy goes.
+pub fn wav_file(path: str, copy: str) -> WavFile needs { std.sys.Fs, std.sys.Process } fails { NotImported } {
+    let name = file_name(path)
+    let info = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail NotImported { why: "Can't read $path" } }
+    if info.kind is .Dir { fail NotImported { why: "$name is a folder" } }
+    match (try tinyasr.WavReader.open(path)) {
+        .Ok(r) => {
+            tinyasr.WavReader.close(move r)
+            return WavFile { path: path.clone(), copied: false }
+        }
+        .Err(e) => if !tinyasr.other_format(e) { fail NotImported { why: "$name: ${e.msg}" } }
+    }
+    let cmd = std.sys.command("/usr/bin/afconvert")
+    cmd.args = ["-f", "WAVE", "-d", "LEI16@16000", path.clone(), copy.clone()]
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if ran is .None {
+        let _ = macui.try_remove_file(copy)
+        fail NotImported { why: "$name has no sound this Mac can read" }
+    }
+    WavFile { path: copy.clone(), copied: true }
+}
+
+pub fn WavFile.done(w: WavFile) needs { std.sys.Fs } { if w.copied { let _ = macui.try_remove_file(w.path) } }
+
+pub fn file_name(path: str) -> str { std.path.file_name(path) catch { std.NotFound { .. } => path.clone() } }
+
+/// A file's name without its extension, as a note's title.
+pub fn title_of_file(path: str) -> str {
+    let name = file_name(path)
+    let parts = name.split(".")
+    if parts.len() < 2 || parts[0].is_empty() { return name.trim() }
+    name[0..name.len() - parts[parts.len() - 1].len() - 1].trim()
+}
+
+pub fn new_recording_id() -> str needs { std.sys.Clock, macui.AppKit } {
+    new_id("rec", now_iso(), random_bits())
+}
+
+/// Copies a file's sound into recording `id` and makes a note for it. The file itself isn't touched. The
+/// recording's record comes last, so nothing transcribes half of it.
+pub fn import_audio(id: str, req: ImportReq) -> Imported
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, macui.AppKit } fails { NotImported } {
+    let home = recor_home()
+    if !claim_recording(home, id) { fail NotImported { why: "Can't write to ${recordings_dir(home)}" } }
+    let fd = std.sys.Fs.open(import_lock_path(home, id), .ReadWriteCreate) catch {
+        std.sys.IoError { .. } => {
+            let _ = remove_recording(home, id)
+            fail NotImported { why: "Can't write to ${recordings_dir(home)}" }
+        }
+    }
+    let held = try std.sys.Fs.lock(fd, .Exclusive)
+    let got: std.Result<Imported, NotImported> = if held is .Ok(_) { try fill_recording(home, id, req) } else { .Err(NotImported { why: "Can't write to ${recordings_dir(home)}" }) }
+    if got is .Err(_) { let _ = remove_recording(home, id) }
+    let _ = close_file(move fd)
+    match got {
+        .Ok(done) => done
+        .Err(e) => fail e
+    }
+}
+
+priv fn fill_recording(home: str, id: str, req: ImportReq) -> Imported
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, macui.AppKit } fails { NotImported } {
+    let wav = wav_file(req.path, std.path.join(recording_dir(home, id), "import.wav"))?
+    let kept = try copy_sound(home, id, wav.path)
+    wav.done()
+    if kept is .Err(e) { fail NotImported { why: "${file_name(req.path)}: ${e.why}" } }
+    let note = new_note(if req.title.is_empty() { title_of_file(req.path) } else { req.title.clone() })
+    let rec = Recording {
+        id: id.clone(), note_id: note.id.clone(), started_at: now_iso(), state: "stopped", sealed: true,
+        language: if req.lang.is_empty() { load_settings().language.clone() } else { req.lang.clone() },
+        source: file_name(req.path),
+    }
+    if note.id.is_empty() || !save_recording(home, rec) {
+        if !note.id.is_empty() { let _ = delete_note(note.id) }
+        fail NotImported { why: "Can't write to ${config_dir(home)}" }
+    }
+    Imported { note_id: note.id, recording_id: id.clone() }
+}
+
+priv fn copy_sound(home: str, id: str, path: str) needs { std.sys.Fs } fails { NotImported } {
+    let wav = tinyasr.WavReader.open(path) catch { tinyasr.ModelError { msg } => fail NotImported { why: msg } }
+    let at: u64 = 0
+    let why = ""
+    loop {
+        match (try wav.next()) {
+            .Ok(pcm) => {
+                if pcm.is_empty() { break }
+                if !write_channel(home, id, REC_MIC, at, pcm.view_of()) { why = "no room on disk"; break }
+                at += pcm.len()
+            }
+            .Err(e) => { why = e.msg.clone(); break }
+        }
+    }
+    tinyasr.WavReader.close(move wav)
+    if why.is_empty() && !seal_channel(home, id, REC_MIC) { why = "no room on disk" }
+    if !why.is_empty() { fail NotImported { why } }
+}
+
+// ---- In the window ----
+
+/// Imports files one after the other and then transcribes them, off the main thread.
+pub fn import_files(paths: [str]) needs { macui.AppKit, RecorSys } {
+    if paths.is_empty() { return }
+    let list: Vec<u64> = []
+    for p in paths { list.push(macui.ns(p)) }
+    in_background(RecorSys.import_cb().raw(), macui.array(list.view_of()))
+}
+
+@c_fn("rc_import")
+pub fn rc_import(b: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys, tinyasr.Blas } {
+            let files = macui.captured(b)
+            let made: Vec<Imported> = []
+            let problems: Vec<str> = []
+            for i in 0u64..macui.count(files) {
+                let path = macui.text_of(macui.at(files, i))
+                let id = new_recording_id()
+                edit_audio() { st =>
+                    // listed before it exists, so nobody else starts on it
+                    st.jobs.push(id.clone())
+                    if !st.recording { st.last_error = ""; st.status_label = "Reading ${file_name(path)}…" }
+                }
+                macui.on_main(RecorSys.live_refresh_cb().raw(), 0)
+                match (try import_audio(id, ImportReq { path: path.clone() })) {
+                    .Ok(got) => {
+                        if made.is_empty() { macui.on_main(RecorSys.show_transcript_cb().raw(), macui.ns(got.note_id)) }
+                        made.push(got)
+                    }
+                    .Err(e) => {
+                        drop_job(id)
+                        edit_audio() { st => st.last_error = e.why.clone() }
+                        problems.push(e.why.clone())
+                        macui.on_main(RecorSys.ui_refresh_cb().raw(), 0)
+                        macui.notify("Not imported")
+                    }
+                }
+            }
+            for m in made {
+                run_job(m.recording_id)
+                let aud = audio_snapshot()
+                if !aud.recording && !aud.last_error.is_empty() && !problems.contains(aud.last_error) { problems.push(aud.last_error.clone()) }
+            }
+            if problems.is_empty() { return }
+            // the files that went well have wiped it
+            edit_audio() { st => st.last_error = if problems.len() == 1 { problems[0].clone() } else { "${problems[0]} (and ${problems.len() - 1} more)" } }
+            macui.on_main(RecorSys.ui_refresh_cb().raw(), 0)
+        }
+    }
+}
+
+/// Opens a note on its transcript, after its recording stopped or its file was read. Not while another
+/// recording is running: that one stays in view.
+@c_fn("rc_show_transcript")
+pub fn rc_show_transcript(b: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit } {
+            let aud = audio_snapshot()
+            if !aud.recording && !aud.waiting && flush_editor_to_disk() {
+                open_note(macui.text_of(macui.captured(b)))
+                edit_ui() { u => u.active_tab = 2 }
+            }
+            refresh_workspace()
+        }
+    }
+}
+
+/// The files being dragged; empty when it is something else, like text.
+priv fn dragged_files(info: u64) -> Vec<str> needs { macui.AppKit } {
+    let only_files = macui.dict()
+    macui.put(only_files, macui.constant(c"NSPasteboardURLReadingFileURLsOnlyKey"), macui.yes())
+    let board = macui.msg(info, c"draggingPasteboard")
+    let urls = macui.msg2(board, c"readObjectsForClasses:options:", macui.array([macui.cls(c"NSURL")]), only_files)
+    let out: Vec<str> = []
+    for i in 0u64..macui.count(urls) { out.push(macui.text_of(macui.msg(macui.at(urls, i), c"path"))) }
+    out
+}
+
+priv fn show_drop_card(on: bool) needs { macui.AppKit } {
+    let wc = macui.global(c"rcMainWin")
+    if wc == 0 { return }
+    macui.set_word(wc, c"rcDropping", if on { 1 } else { 0 })
+    macui.call1(macui.prop(wc, c"rcDropCard"), c"setHidden:", if on { 0 } else { 1 })
+}
+
+/// NSDraggingDestination, for the window and for the text in it. Files are for Recor; anything else dropped
+/// on the text (`RecorEditor`) is the text view's own business.
+@c_fn("rc_drag")
+pub fn rc_drag(this: u64, cmd: u64, info: u64) -> u64 {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys } {
+            let wc = macui.global(c"rcMainWin")
+            if wc == 0 { return 0 }
+            let over = cmd == macui.sel(c"draggingEntered:") || cmd == macui.sel(c"draggingUpdated:")
+            if over && macui.prop(wc, c"rcDropping") == 0 && !dragged_files(info).is_empty() { show_drop_card(true) }
+            if macui.prop(wc, c"rcDropping") == 0 {
+                if macui.flag1(this, c"isKindOfClass:", macui.cls(c"NSTextView")) {
+                    let to: [u64; 2] = [this, macui.cls(c"NSTextView")]
+                    return macui.AppKit.super1(to, cmd, info)
+                }
+                return 0
+            }
+            if cmd == macui.sel(c"performDragOperation:") {
+                let files = dragged_files(info)
+                import_files(files.view_of())
+            }
+            if cmd == macui.sel(c"draggingExited:") || cmd == macui.sel(c"concludeDragOperation:") || cmd == macui.sel(c"draggingEnded:") { show_drop_card(false) }
+            // NSDragOperationCopy, or yes
+            return 1
+        }
+    }
+    0
+}

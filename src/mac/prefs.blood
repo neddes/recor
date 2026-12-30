@@ -1,0 +1,415 @@
+namespace recor
+
+// Settings window: identical 856x656 obsidian sidebar + cards + drawn controls as Lancet,
+// built directly on `pkg/macui`.
+
+priv const P_WIDE: f64 = 856.0
+priv const P_TALL: f64 = 656.0
+priv const P_SIDE: f64 = 186.0
+priv const P_PANE: f64 = 670.0
+priv const P_PAD: f64 = 30.0
+priv const P_COL: f64 = 295.0
+priv const P_RIGHT: f64 = 345.0
+
+priv const K_TAB: u64 = 0
+priv const K_CHECK: u64 = 1
+priv const K_SEG: u64 = 2
+priv const K_SWITCH: u64 = 3
+
+priv const TAB_SYMS: [std.ffi.CStr; 4] = [c"slider.horizontal.3", c"waveform", c"sparkles", c"keyboard"]
+
+priv fn bit(on: bool) -> u64 { if on { 1 } else { 0 } }
+
+/// The login item has the app's path in it: after the app has moved it has to be written again.
+pub fn renew_login_item() needs { std.sys.Env, std.sys.Fs, macui.AppKit } {
+    if !(std.sys.Env.var("RECOR_HOME") ?? "").is_empty() || own_bundle().is_empty() { return }
+    if launches_at_login() { macui.launch_at_login_plist("dev.recor.app", true) }
+}
+
+priv fn launches_at_login() -> bool needs { std.sys.Fs, macui.AppKit } {
+    std.sys.Fs.exists(std.path.join(macui.home(), "Library/LaunchAgents/dev.recor.app.plist")) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn ctrl(p: u64, parent: u64, r: macui.Rect, kind: u64, tag: u64, text: u64, index: u64, value: u64) -> u64 needs { macui.AppKit } {
+    let v = macui.view_new(c"RecorControl", r)
+    macui.set_word(v, c"rcKind", kind)
+    macui.set_word(v, c"rcTag", tag)
+    macui.set_prop(v, c"rcText", text)
+    macui.set_word(v, c"rcIndex", index)
+    macui.set_word(v, c"rcValue", value)
+    macui.set_word(v, c"rcPrefs", p)
+    macui.add(parent, v)
+    v
+}
+
+@c_fn("rc_prefs_draw")
+pub fn rc_prefs_draw(this: u64, cmd: u64, dx: f64, dy: f64, dw: f64, dh: f64) {
+    provide { macui.AppKit } {
+        let b = macui.bounds(this)
+        let text = macui.prop(this, c"rcText")
+        let value = macui.prop(this, c"rcValue")
+        let idx = macui.prop(this, c"rcIndex")
+        match macui.prop(this, c"rcKind") {
+            0 => macui.draw_sidebar_tab(b, TAB_SYMS[idx % 4], text, value == idx)
+            1 => macui.draw_checkbox(b, text, value != 0)
+            2 => macui.draw_segment(b, text, value)
+            _ => macui.draw_switch(value != 0)
+        }
+    }
+}
+
+@c_fn("rc_prefs_mouse")
+pub fn rc_prefs_mouse(this: u64, cmd: u64, event: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys } {
+            let _ = macui.AppKit.autorelease(macui.AppKit.retain(this))
+            let kind = macui.prop(this, c"rcKind")
+            let value = macui.prop(this, c"rcValue")
+            if kind == K_CHECK || kind == K_SWITCH {
+                value = if value == 0 { 1 } else { 0 }
+            } else if kind == K_SEG {
+                let n = macui.count(macui.prop(this, c"rcText"))
+                let part = macui.event_point(this, event).x / std.f64.max(1.0, macui.bounds(this).w) * n.to_f64()
+                value = std.f64.clamp(std.f64.floor(part), 0.0, n.to_f64() - 1.0).to_u64()
+            } else {
+                value = macui.prop(this, c"rcIndex")
+            }
+            macui.set_word(this, c"rcValue", value)
+            macui.redraw(this)
+            apply_setting_change(macui.prop(this, c"rcPrefs"), macui.prop(this, c"rcTag"), value)
+        }
+    }
+}
+
+priv fn apply_setting_change(p: u64, tag: u64, val: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, macui.AppKit, RecorSys } {
+    if tag == 0 {
+        open_prefs_tab(p, val)
+        return
+    }
+    let s = load_settings()
+    let on = val != 0
+    if tag == 1 { s.capture_system_audio = on }
+    else if tag == 2 { s.capture_microphone = on }
+    else if tag == 3 { s.auto_enhance_on_stop = on }
+    else if tag == 4 {
+        s.launch_at_startup = on
+        macui.launch_at_login_plist("dev.recor.app", on)
+    }
+    else if tag == 5 {
+        let langs = offered_languages(6)
+        let l = langs[val % langs.len()]
+        s.language = l.clone()
+        s.model_pack = pack_for_language(l)
+    }
+    else if tag == 6 {
+        s.beam_width = if val == 0 { 1 } else { 4 }
+    }
+    else if tag == 7 {
+        let provs: [str; 4] = ["local", "openai", "ollama", "custom"]
+        s.ai_provider = provs[val % 4].clone()
+    }
+    else if tag == 8 {
+        let tpls: [str; 4] = ["general", "customer", "one_on_one", "standup"]
+        s.default_template = tpls[val % 4].clone()
+    }
+    else if tag == 9 { s.detect_meetings = val != 0 }
+    else if tag == 10 { s.mixed_languages = on }
+    keep_settings(s)
+    if tag == 7 { open_prefs_tab(p, 2) }
+    refresh_workspace()
+}
+
+priv fn keep_settings(s: Settings) needs { std.sys.Env, std.sys.Fs, macui.AppKit } {
+    if !save_settings(s) { macui.notify("Not saved") }
+}
+
+priv fn prefs_new() -> u64 needs { macui.AppKit } {
+    let v = macui.work_area()
+    let r = macui.rect(v.mid_x() - P_WIDE * 0.5, v.mid_y() - P_TALL * 0.5, P_WIDE, P_TALL)
+    let win = macui.chrome_window_new(r, c"Settings", false, macui.col_surface())
+    let p = macui.AppKit.autorelease(macui.msg1(macui.alloc(c"RecorPrefs"), c"initWithWindow:", win))
+    macui.call1(win, c"setDelegate:", p)
+
+    let root = macui.msg(win, c"contentView")
+    macui.backdrop(root, macui.col_surface())
+    let bar = macui.card_new(macui.rect(0.0, 0.0, P_SIDE, P_TALL), macui.col_sidebar(), 0, 0.0, 0.0)
+    let _ = macui.block_view(bar, macui.rect(P_SIDE - 1.0, 0.0, 1.0, P_TALL), macui.col_line())
+    let names = [c"General", c"TinyASR", c"AI & Notes", c"Hotkeys"]
+    let tabs = macui.new(c"NSMutableArray")
+    for i in 0u64..4 {
+        let tr = macui.rect(14.0, P_TALL - 88.0 - i.to_f64() * 42.0, P_SIDE - 28.0, 36.0)
+        macui.call1(tabs, c"addObject:", ctrl(p, bar, tr, K_TAB, 0, macui.lit(names[i]), i, 0))
+    }
+    macui.set_prop(p, c"rcTabs", tabs)
+    let _ = macui.label(bar, macui.lit(c"Recor 0.1"), macui.rect(22.0, 18.0, 130.0, 16.0), macui.font(11.5, macui.REGULAR), macui.white(0.44, 1.0))
+    macui.add(root, bar)
+
+    let pane = macui.view_new(c"NSView", macui.rect(P_SIDE, 0.0, P_PANE, P_TALL))
+    macui.add(root, pane)
+    macui.set_prop(p, c"rcPane", pane)
+    p
+}
+
+priv fn open_prefs_tab(p: u64, tab: u64) needs { std.sys.Env, std.sys.Fs, macui.AppKit } {
+    // a field that is still being edited saves when it loses focus
+    macui.call1(macui.msg(p, c"window"), c"makeFirstResponder:", 0)
+    macui.set_word(p, c"rcTab", tab)
+    let tabs = macui.prop(p, c"rcTabs")
+    for i in 0u64..macui.count(tabs) {
+        macui.set_word(macui.at(tabs, i), c"rcValue", tab)
+        macui.redraw(macui.at(tabs, i))
+    }
+    let host = macui.prop(p, c"rcPane")
+    macui.clear_views(host)
+    if tab == 0 { tab_general(p, host) }
+    else if tab == 1 { tab_models(p, host) }
+    else if tab == 2 { tab_ai(p, host) }
+    else { tab_hotkeys(p, host) }
+}
+
+priv fn tab_general(p: u64, host: u64) needs { std.sys.Env, std.sys.Fs, macui.AppKit } {
+    let s = load_settings()
+    let _ = macui.title_label(host, c"General", P_PAD, P_TALL - 56.0, 220.0)
+    let _ = macui.heading_label(host, c"Audio Capture (No Bot)", P_PAD, P_TALL - 94.0, P_COL)
+    let audio = macui.panel_card(host, macui.rect(P_PAD, P_TALL - 224.0, P_COL, 122.0))
+    let _ = macui.row_label(audio, c"System Audio (Other)", 16.0, 86.0, 190.0, 17.0)
+    let _ = macui.note_label(audio, c"Everyone else in the call", macui.rect(16.0, 68.0, 190.0, 15.0), 11.0)
+    let _ = ctrl(p, audio, macui.rect(P_COL - 52.0, 74.0, 36.0, 24.0), K_SWITCH, 1, 0, 0, bit(s.capture_system_audio))
+    macui.divide(audio, 58.0)
+    let _ = macui.row_label(audio, c"Microphone (Me)", 16.0, 30.0, 190.0, 17.0)
+    let _ = macui.note_label(audio, c"Your own voice", macui.rect(16.0, 12.0, 190.0, 15.0), 11.0)
+    let _ = ctrl(p, audio, macui.rect(P_COL - 52.0, 18.0, 36.0, 24.0), K_SWITCH, 2, 0, 0, bit(s.capture_microphone))
+
+    let _ = macui.heading_label(host, c"Automation", P_RIGHT, P_TALL - 94.0, P_COL)
+    let after = macui.panel_card(host, macui.rect(P_RIGHT, P_TALL - 224.0, P_COL, 122.0))
+    let _ = ctrl(p, after, macui.rect(0.0, 82.0, P_COL, 34.0), K_CHECK, 9, macui.lit(c"Detect meetings (menu-bar pill)"), 0, bit(s.detect_meetings))
+    macui.divide(after, 80.0)
+    let _ = ctrl(p, after, macui.rect(0.0, 44.0, P_COL, 34.0), K_CHECK, 3, macui.lit(c"Enhance on stop, with an AI model"), 0, bit(s.auto_enhance_on_stop))
+    macui.divide(after, 42.0)
+    let _ = ctrl(p, after, macui.rect(0.0, 6.0, P_COL, 34.0), K_CHECK, 4, macui.lit(c"Launch Recor at login"), 0, bit(launches_at_login()))
+
+    let w = P_PANE - P_PAD * 2.0
+    let _ = macui.heading_label(host, c"Default Meeting Template", P_PAD, P_TALL - 262.0, w)
+    let tcard = macui.panel_card(host, macui.rect(P_PAD, P_TALL - 344.0, w, 74.0))
+    let _ = macui.row_label(tcard, c"Template", 16.0, 28.0, 120.0, 18.0)
+    let tnames = macui.array([macui.lit(c"General"), macui.lit(c"Customer"), macui.lit(c"1:1"), macui.lit(c"Standup")])
+    let tval: u64 = if s.default_template == "customer" { 1 } else if s.default_template == "one_on_one" { 2 } else if s.default_template == "standup" { 3 } else { 0 }
+    let _ = ctrl(p, tcard, macui.rect(w - 348.0, 22.0, 332.0, 28.0), K_SEG, 8, tnames, 0, tval)
+
+    let _ = macui.heading_label(host, c"Storage", P_PAD, P_TALL - 384.0, w)
+    let scard = macui.panel_card(host, macui.rect(P_PAD, P_TALL - 462.0, w, 70.0))
+    let _ = macui.note_label(scard, c"Notes & models  ·  ~/.config/recor/", macui.rect(16.0, 26.0, 360.0, 18.0), 12.0)
+    let _ = macui.push_button(scard, c"Show in Finder", macui.rect(w - 134.0, 22.0, 118.0, 26.0), p, c"revealConfig:")
+}
+
+priv fn tab_models(p: u64, host: u64) needs { std.sys.Env, std.sys.Fs, macui.AppKit } {
+    let s = load_settings()
+    let home = recor_home()
+    let w = P_PANE - P_PAD * 2.0
+    let _ = macui.title_label(host, c"TinyASR Models", P_PAD, P_TALL - 56.0, 280.0)
+    let _ = macui.note_label(host, c"Speech models by Telegram (Apache 2.0). They run on this Mac; audio is never uploaded.", macui.rect(P_PAD, P_TALL - 84.0, w, 18.0), 12.0)
+
+    let top_card = macui.panel_card(host, macui.rect(P_PAD, P_TALL - 154.0, w, 54.0))
+    let _ = macui.row_label(top_card, c"Language", 16.0, 18.0, 150.0, 18.0)
+    let langs = offered_languages(6)
+    let lnames = macui.new(c"NSMutableArray")
+    let lval: u64 = 0
+    for i in 0u64..langs.len() {
+        macui.call1(lnames, c"addObject:", if i == 0 { macui.lit(c"Auto") } else { macui.ns(std.text.upper(langs[i])) })
+        if langs[i] == s.language { lval = i }
+    }
+    let _ = ctrl(p, top_card, macui.rect(w - 316.0, 13.0, 300.0, 28.0), K_SEG, 5, lnames, 0, lval)
+
+    let _ = macui.heading_label(host, c"Language Packs", P_PAD, P_TALL - 182.0, w)
+    let packs = tinyasr.model_catalog()
+    let show_n = std.num.min(5u64, packs.len())
+    let row_h = 54.0
+    let card_h = show_n.to_f64() * row_h + 10.0
+    let pcard = macui.panel_card(host, macui.rect(P_PAD, P_TALL - 190.0 - card_h, w, card_h))
+    for i in 0u64..show_n {
+        let pk = packs[i]
+        let y = card_h - (i + 1).to_f64() * row_h
+        let installed = std.sys.Fs.exists(model_file_path(home, pk.id)) catch { std.sys.IoError { .. } => false }
+        let _ = macui.label(pcard, macui.ns("${pk.id}.tzf  (${pk.size_mb} MB)"), macui.rect(16.0, y + 26.0, 340.0, 17.0), macui.font(12.5, macui.MEDIUM), macui.col_text())
+        let _ = macui.label(pcard, macui.ns(pk.languages), macui.rect(16.0, y + 8.0, 380.0, 15.0), macui.font(11.0, macui.REGULAR), macui.col_muted())
+        if installed {
+            let badge = macui.label(pcard, macui.lit(c"Installed"), macui.rect(w - 94.0, y + 18.0, 78.0, 17.0), macui.font(11.5, macui.MEDIUM), macui.col_green())
+            macui.align(badge, 2)
+        } else {
+            let btn = macui.push_button(pcard, c"Download", macui.rect(w - 102.0, y + 13.0, 86.0, 26.0), p, c"downloadPack:")
+            macui.call1(btn, c"setTag:", i)
+        }
+        if i + 1 < show_n { macui.divide(pcard, y) }
+    }
+
+    let top = P_TALL - 190.0 - card_h
+    let _ = macui.heading_label(host, c"Advanced", P_PAD, top - 28.0, w)
+    let adv = macui.panel_card(host, macui.rect(P_PAD, top - 146.0, w, 110.0))
+    let _ = macui.row_label(adv, c"Mixed languages", 16.0, 78.0, 300.0, 18.0)
+    let _ = macui.note_label(adv, c"With Auto, picks the language per sentence. Off: one per recording, less CPU.", macui.rect(16.0, 60.0, w - 90.0, 16.0), 11.0)
+    let _ = ctrl(p, adv, macui.rect(w - 52.0, 70.0, 36.0, 24.0), K_SWITCH, 10, 0, 0, bit(s.mixed_languages))
+    macui.divide(adv, 50.0)
+    let _ = macui.row_label(adv, c"Decoding", 16.0, 16.0, 180.0, 18.0)
+    let bnames = macui.array([macui.lit(c"Fast (Greedy)"), macui.lit(c"Accurate (Beam 4)")])
+    let _ = ctrl(p, adv, macui.rect(w - 276.0, 11.0, 260.0, 28.0), K_SEG, 6, bnames, 0, if s.beam_width > 1 { 1 } else { 0 })
+}
+
+priv fn ai_field(p: u64, card: u64, class: std.ffi.CStr, title: std.ffi.CStr, y: f64, text: str, hint: std.ffi.CStr, tag: u64) needs { macui.AppKit } {
+    let w = P_PANE - P_PAD * 2.0
+    let _ = macui.row_label(card, title, 16.0, y + 4.0, 130.0, 18.0)
+    let f = macui.view_new(class, macui.rect(160.0, y, w - 176.0, 26.0))
+    macui.call1(f, c"setPlaceholderString:", macui.lit(hint))
+    macui.set_text(f, text)
+    macui.aim(f, p, c"aiFieldChanged:")
+    // Return isn't needed: leaving the field saves it too
+    macui.call1(macui.msg(f, c"cell"), c"setSendsActionOnEndEditing:", 1)
+    macui.call1(f, c"setTag:", tag)
+    macui.add(card, f)
+}
+
+priv fn ai_line(s: Settings) -> str needs { std.sys.Env } {
+    let to = resolve_api_endpoint(s).0
+    if to.is_empty() { "No model: no enhanced notes, and Ask Recor only quotes. Nothing is sent anywhere." } else { "Notes and transcripts are sent to $to" }
+}
+
+/// Every service shows its own settings only, and where notes go.
+priv fn tab_ai(p: u64, host: u64) needs { std.sys.Env, std.sys.Fs, macui.AppKit } {
+    let s = load_settings()
+    let w = P_PANE - P_PAD * 2.0
+    let to = resolve_api_endpoint(s).0
+    let used: u64 = if s.ai_provider == "openai" { 1 } else if s.ai_provider == "ollama" { 2 } else if s.ai_provider == "custom" { 3 } else if s.ai_provider == "auto" && !to.is_empty() { 1 } else { 0 }
+    let _ = macui.title_label(host, c"AI & Notes", P_PAD, P_TALL - 56.0, 260.0)
+    let _ = macui.note_label(host, c"Who writes the enhanced notes and answers questions.", macui.rect(P_PAD, P_TALL - 84.0, w, 18.0), 12.0)
+
+    let card = macui.panel_card(host, macui.rect(P_PAD, P_TALL - 340.0, w, 240.0))
+    let _ = macui.row_label(card, c"Service", 16.0, 198.0, 120.0, 18.0)
+    let pnames = macui.array([macui.lit(c"None"), macui.lit(c"OpenAI"), macui.lit(c"Ollama"), macui.lit(c"Custom")])
+    let _ = ctrl(p, card, macui.rect(w - 336.0, 192.0, 320.0, 28.0), K_SEG, 7, pnames, 0, used)
+    macui.divide(card, 178.0)
+
+    if used == 1 {
+        ai_field(p, card, c"NSTextField", c"Model", 136.0, s.ai_model, c"gpt-4o-mini", 0)
+        ai_field(p, card, c"NSSecureTextField", c"API Key", 96.0, s.ai_api_key, c"Needed for enhanced notes and answers", 1)
+    } else if used == 2 {
+        ai_field(p, card, c"NSTextField", c"Model", 136.0, s.ollama_model, c"llama3.2", 2)
+    } else if used == 3 {
+        ai_field(p, card, c"NSTextField", c"Endpoint", 136.0, s.ai_endpoint, c"https://…/v1/chat/completions", 3)
+        ai_field(p, card, c"NSTextField", c"Model", 96.0, s.custom_model, c"The service's name for it", 4)
+        ai_field(p, card, c"NSSecureTextField", c"API Key", 56.0, s.custom_api_key, c"If the service needs one", 5)
+    }
+    macui.set_prop(p, c"rcAiLine", macui.label(card, macui.ns(ai_line(s)), macui.rect(16.0, 18.0, w - 32.0, 16.0), macui.font(11.5, macui.REGULAR), macui.col_muted()))
+}
+
+priv fn tab_hotkeys(p: u64, host: u64) needs { std.sys.Env, std.sys.Fs, macui.AppKit } {
+    let s = load_settings()
+    let w = P_PANE - P_PAD * 2.0
+    let _ = macui.title_label(host, c"Hotkeys", P_PAD, P_TALL - 56.0, 220.0)
+    let _ = macui.note_label(host, c"The first two work in any app. The others work while Recor is in front.", macui.rect(P_PAD, P_TALL - 84.0, w, 18.0), 12.0)
+
+    let card = macui.panel_card(host, macui.rect(P_PAD, P_TALL - 344.0, w, 240.0))
+    let rows: [(std.ffi.CStr, str); 6] = [
+        (c"Start or Stop Recording", macui.shortcut_text(s.hotkeys.toggle_record)),
+        (c"Show Recor", macui.shortcut_text(s.hotkeys.show_app)),
+        (c"New Note", "⌘N"),
+        (c"Enhance", "⇧⌘G"),
+        (c"Ask Recor", "⌘J"),
+        (c"Quick Actions", "⌘K"),
+    ]
+    for i in 0u64..6 {
+        let y = 198.0 - i.to_f64() * 38.0
+        let _ = macui.row_label(card, rows[i].0, 16.0, y + 6.0, 320.0, 18.0)
+        let kl = macui.label(card, macui.ns(rows[i].1), macui.rect(w - 130.0, y + 6.0, 114.0, 18.0), macui.mono(12.0, macui.MEDIUM), macui.col_muted())
+        macui.align(kl, 2)
+        if i + 1 < 6 { macui.divide(card, y - 3.0) }
+    }
+}
+
+pub fn show_prefs(tab: u64) needs { std.sys.Env, std.sys.Fs, macui.AppKit } {
+    if macui.global(c"rcPrefs") == 0 { macui.set_global(c"rcPrefs", prefs_new()) }
+    let p = macui.global(c"rcPrefs")
+    open_prefs_tab(p, tab)
+    macui.call1(p, c"showWindow:", 0)
+    macui.bring_forward(macui.msg(p, c"window"))
+}
+
+pub fn prefs_window() -> u64 needs { macui.AppKit } { macui.msg(macui.global(c"rcPrefs"), c"window") }
+
+@c_fn("rc_model_dl")
+pub fn rc_model_dl(b: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys } {
+            let idx = macui.msg(macui.captured(b), c"longValue")
+            let packs = tinyasr.model_catalog()
+            if idx >= packs.len() { return }
+            let why = download_model(recor_home(), packs[idx].id)
+            if !why.is_empty() { edit_audio() { st => if !st.recording { st.last_error = why.clone() } } }
+            macui.notify(if why.is_empty() { "Model ready" } else { "Download failed" })
+            if why.is_empty() { macui.on_main(RecorSys.model_ready_cb().raw(), 0) }
+        }
+    }
+}
+
+/// A new model: shows it as installed and transcribes recordings that waited for it.
+@c_fn("rc_model_ready")
+pub fn rc_model_ready(b: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys } {
+            let p = macui.global(c"rcPrefs")
+            if p != 0 && macui.prop(p, c"rcTab") == 1 { open_prefs_tab(p, 1) }
+            recover_recordings()
+        }
+    }
+}
+
+@c_fn("rc_prefs_action")
+pub fn rc_prefs_action(this: u64, cmd: u64, sender: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys } {
+            let s = load_settings()
+            if cmd == macui.sel(c"revealConfig:") {
+                let home = recor_home()
+                let u = macui.msg1(macui.cls(c"NSURL"), c"fileURLWithPath:", macui.ns(config_dir(home)))
+                macui.call1(macui.msg(macui.cls(c"NSWorkspace"), c"sharedWorkspace"), c"activateFileViewerSelectingURLs:", macui.array([u]))
+            } else if cmd == macui.sel(c"aiFieldChanged:") {
+                let text = macui.text_of(macui.msg(sender, c"stringValue")).trim()
+                match macui.msg(sender, c"tag") {
+                    0 => { s.ai_model = text }
+                    1 => { s.ai_api_key = text }
+                    2 => { s.ollama_model = text }
+                    3 => { s.ai_endpoint = text }
+                    4 => { s.custom_model = text }
+                    _ => { s.custom_api_key = text }
+                }
+                keep_settings(s)
+                macui.set_text(macui.prop(this, c"rcAiLine"), ai_line(s))
+            } else if cmd == macui.sel(c"windowWillClose:") {
+                macui.call1(macui.msg(this, c"window"), c"makeFirstResponder:", 0)
+            } else if cmd == macui.sel(c"downloadPack:") {
+                let idx = macui.msg(sender, c"tag")
+                macui.notify("Downloading Model…")
+                macui.AppKit.dispatch_async(
+                    macui.AppKit.dispatch_queue(25, 0),
+                    macui.block(RecorSys.model_dl_cb().raw(), macui.boxed_int(idx)),
+                )
+            }
+        }
+    }
+}
+
+pub fn install_prefs_classes() needs { macui.AppKit, RecorSys } {
+    let c = macui.class_begin(c"RecorControl", c"NSControl")
+    if c != 0 {
+        macui.method(c, c"drawRect:", macui.DRAW, RecorSys.prefs_draw_cb().raw())
+        macui.method(c, c"mouseDown:", macui.VOID_OBJ, RecorSys.prefs_mouse_cb().raw())
+        macui.AppKit.register_class(c)
+    }
+    let p = macui.class_begin(c"RecorPrefs", c"NSWindowController")
+    if p != 0 {
+        let a = RecorSys.prefs_action_cb().raw()
+        macui.method(p, c"revealConfig:", macui.VOID_OBJ, a)
+        macui.method(p, c"aiFieldChanged:", macui.VOID_OBJ, a)
+        macui.method(p, c"windowWillClose:", macui.VOID_OBJ, a)
+        macui.method(p, c"downloadPack:", macui.VOID_OBJ, a)
+        macui.AppKit.register_class(p)
+    }
+}

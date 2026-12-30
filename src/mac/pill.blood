@@ -1,0 +1,419 @@
+namespace recor
+
+// Draggable floating recording audio pill:
+// - Appears right below Recor's menu-bar icon by default while recording
+// - Freely draggable anywhere on screen (remembers placement)
+// - Expands smoothly on hover to display the live TinyASR transcript + waveform + Stop button.
+
+priv const COMPACT_W: f64 = 166.0
+priv const COMPACT_H: f64 = 32.0
+priv const EXPAND_W: f64 = 356.0
+priv const EXPAND_H: f64 = 112.0
+
+priv fn pill_default_top_center() -> macui.Pt needs { macui.AppKit } {
+    let s = if macui.main_screen() != 0 { macui.main_screen() } else { macui.first(macui.screens()) }
+    let frame = if s == 0 { macui.rect(0.0, 0.0, 1440.0, 900.0) } else { macui.rect_of(s, c"frame") }
+    let win = macui.msg(macui.msg(macui.status_item(), c"button"), c"window")
+    let at = if win == 0 { macui.Rect {} } else { macui.rect_of(win, c"frame") }
+    if at.w > 0.0 {
+        macui.pt(at.mid_x(), at.y - 6.0)
+    } else {
+        macui.pt(frame.max_x() - 180.0, frame.max_y() - 32.0)
+    }
+}
+
+priv fn pill_panel() -> u64 needs { macui.AppKit } { macui.global(c"rcLivePillWin") }
+priv fn pill_view() -> u64 needs { macui.AppKit } { macui.global(c"rcLivePillView") }
+
+// The small pill's place is what is remembered (`rcHomeX`, its middle, and `rcHomeTop`): the open one hangs
+// from it, moved in where it would leave the screen.
+
+priv fn pill_rect(v: u64, expanded: bool) -> macui.Rect needs { macui.AppKit } {
+    let x = macui.real(v, c"rcHomeX")
+    let top = macui.real(v, c"rcHomeTop")
+    if !expanded { return macui.rect(std.f64.floor(x - COMPACT_W * 0.5), std.f64.floor(top - COMPACT_H), COMPACT_W, COMPACT_H) }
+    let on = macui.msg(pill_panel(), c"screen")
+    let s = if on != 0 { on } else if macui.main_screen() != 0 { macui.main_screen() } else { macui.first(macui.screens()) }
+    let sf = if s == 0 { macui.rect(0.0, 0.0, 1440.0, 900.0) } else { macui.rect_of(s, c"frame") }
+    let left = std.f64.clamp(x - EXPAND_W * 0.5, sf.x + 8.0, sf.max_x() - EXPAND_W - 8.0)
+    macui.rect(std.f64.floor(left), std.f64.floor(std.f64.max(sf.y + 8.0, top - EXPAND_H)), EXPAND_W, EXPAND_H)
+}
+
+priv fn pill_home(v: u64, r: macui.Rect) needs { macui.AppKit } {
+    macui.set_real(v, c"rcHomeX", r.mid_x())
+    macui.set_real(v, c"rcHomeTop", r.max_y())
+}
+
+/// Opens or closes the pill. The panel's size is all that is animated, and `rc_pill_draw` draws what fits
+/// the size, so it can turn around halfway. `seconds` 0 is at once.
+priv fn set_pill_expanded(expanded: bool, seconds: f64) needs { macui.AppKit } {
+    let win = pill_panel()
+    let v = pill_view()
+    if win == 0 || v == 0 { return }
+    macui.set_word(v, c"rcExpanded", if expanded { 1 } else { 0 })
+    macui.set_word(v, c"rcMovingUntil", std.perf.now_ns() + (seconds * 1000000000.0).to_u64() + 80000000)
+    let motion = macui.cls(c"NSAnimationContext")
+    macui.call(motion, c"beginGrouping")
+    let ctx = macui.msg(motion, c"currentContext")
+    macui.call_num(ctx, c"setDuration:", seconds)
+    macui.call1(ctx, c"setTimingFunction:", macui.msg1(macui.cls(c"CAMediaTimingFunction"), c"functionWithName:", macui.constant(c"kCAMediaTimingFunctionEaseOut")))
+    let to = pill_rect(v, expanded)
+    let _ = macui.AppKit.r1m1(macui.msg(win, c"animator"), macui.sel(c"setFrame:display:"), to, 1)
+    macui.call(motion, c"endGrouping")
+    macui.redraw(v)
+}
+
+/// Opens the pill while the pointer is on it. Where the pointer is decides, not which event came in: a panel
+/// that changes size under the pointer gets events for leaving and entering that nobody made.
+priv fn follow_pointer() needs { macui.AppKit } {
+    let win = pill_panel()
+    let v = pill_view()
+    if win == 0 || v == 0 || macui.prop(v, c"rcHeldOpen") != 0 || !macui.flag(win, c"isVisible") { return }
+    // it stays as it is while it is dragged
+    if macui.msg(macui.cls(c"NSEvent"), c"pressedMouseButtons") != 0 { return }
+    let expanded = macui.prop(v, c"rcExpanded") != 0
+    let cur = macui.rect_of(win, c"frame")
+    let due = pill_rect(v, expanded)
+    let still = std.perf.now_ns() > macui.prop(v, c"rcMovingUntil")
+    if still && (std.f64.abs(cur.mid_x() - due.mid_x()) > 1.0 || std.f64.abs(cur.max_y() - due.max_y()) > 1.0) { pill_home(v, cur) }
+
+    let at = macui.size_of(macui.cls(c"NSEvent"), c"mouseLocation")
+    let over = holds(pill_rect(v, false), at) || (expanded && holds(pill_rect(v, true), at))
+    if over != expanded { set_pill_expanded(over, 0.2) }
+}
+
+priv fn holds(r: macui.Rect, p: macui.Pt) -> bool { p.x >= r.x && p.x <= r.max_x() && p.y >= r.y && p.y <= r.max_y() }
+
+pub fn show_live_pill(force_expanded: bool) needs { macui.AppKit } {
+    let win = pill_panel()
+    if win == 0 {
+        let anchor = pill_default_top_center()
+        let w = if force_expanded { EXPAND_W } else { COMPACT_W }
+        let h = if force_expanded { EXPAND_H } else { COMPACT_H }
+        let r = macui.rect(std.f64.floor(anchor.x - w * 0.5), std.f64.floor(anchor.y - h), w, h)
+        // Non-activating borderless floating NSPanel (style = 128)
+        win = macui.window_new(c"NSPanel", r, 128)
+        macui.float_window(win, 31)
+        macui.call1(win, c"setMovableByWindowBackground:", 1)
+        macui.call1(win, c"setCollectionBehavior:", 265) // canJoinAllSpaces | fullScreenAuxiliary | stationary
+        macui.call1(win, c"setAppearance:", macui.dark())
+
+        let v = macui.view_new(c"RecorLivePill", macui.rect(0.0, 0.0, w, h))
+        macui.call1(win, c"setContentView:", v)
+        macui.set_global(c"rcLivePillWin", win)
+        macui.set_global(c"rcLivePillView", v)
+        pill_home(v, r)
+        // NSTrackingMouseEnteredAndExited | MouseMoved | ActiveAlways | InVisibleRect: AppKit keeps its size right
+        macui.call1(v, c"addTrackingArea:", macui.AppKit.autorelease(macui.AppKit.r1m3(
+            macui.alloc(c"NSTrackingArea"), macui.sel(c"initWithRect:options:owner:userInfo:"), macui.bounds(v), 643, v, 0,
+        )))
+    }
+    macui.set_word(pill_view(), c"rcHeldOpen", if force_expanded { 1 } else { 0 })
+    set_pill_expanded(force_expanded, 0.0)
+    macui.call(win, c"orderFrontRegardless")
+    macui.redraw(pill_view())
+}
+
+pub fn hide_live_pill() needs { macui.AppKit } {
+    let win = pill_panel()
+    if win != 0 {
+        set_pill_expanded(false, 0.0)
+        macui.hide(win)
+    }
+}
+
+pub fn refresh_live_pill() needs { macui.AppKit } {
+    let v = pill_view()
+    if v == 0 { return }
+    follow_pointer()
+    macui.redraw(v)
+}
+
+pub fn live_pill_open() -> bool needs { macui.AppKit } {
+    let v = pill_view()
+    v != 0 && macui.prop(v, c"rcExpanded") != 0
+}
+
+pub fn live_pill_window() -> u64 needs { macui.AppKit } { pill_panel() }
+
+@c_fn("rc_pill_hover")
+pub fn rc_pill_hover(this: u64, cmd: u64, event: u64) {
+    provide { macui.AppKit } {
+        follow_pointer()
+    }
+}
+
+@c_fn("rc_pill_click")
+pub fn rc_pill_click(this: u64, cmd: u64, event: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys, tinyasr.Blas } {
+            let b = macui.bounds(this)
+            let pt = macui.event_point(this, event)
+            // the button as it is drawn now, with a little room around it, and only once it can be seen
+            if stop_shown(open_part(b)) > 0.5 && holds(stop_rect(b).inset(-5.0, -5.0), pt) {
+                stop_recording()
+                refresh_workspace()
+                return
+            }
+            // Allow smooth dragging by forwarding single mouseDown to window drag,
+            // or double-click to bring the Recor workspace forward.
+            let clicks = macui.msg(event, c"clickCount")
+            if clicks >= 2 {
+                show_workspace()
+            } else {
+                macui.call_super1(c"RecorLivePill", this, cmd, event)
+            }
+        }
+    }
+}
+
+/// The last `max` bytes or so of a text, from a word start on: the end is what was just said.
+pub fn tail_words(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let words = text.split(" ")
+    let out = ""
+    let i = words.len()
+    while i > 0 && out.len() + words[i - 1].len() < max {
+        i -= 1
+        out = if out.is_empty() { words[i].clone() } else { "${words[i]} $out" }
+    }
+    if out.is_empty() {
+        // one long word, or a language without spaces: the last characters that fit
+        let at = text.len() - max
+        while at < text.len() && text.byte(at) & 192 == 128 { at += 1 }
+        out = text[at..text.len()].clone()
+    }
+    "… $out"
+}
+
+/// How far open the pill is, from its size: 0 is the small pill, 1 the open one.
+priv fn open_part(b: macui.Rect) -> f64 { std.f64.clamp((b.w - COMPACT_W) / (EXPAND_W - COMPACT_W), 0.0, 1.0) }
+
+/// How visible the Stop button and the text are: they come in once there is room for them.
+priv fn stop_shown(open: f64) -> f64 { std.f64.clamp((open - 0.4) / 0.6, 0.0, 1.0) }
+
+priv fn header_height(open: f64) -> f64 { COMPACT_H + 2.0 * open }
+
+priv fn stop_rect(b: macui.Rect) -> macui.Rect { macui.rect(b.w - 58.0, b.h - header_height(open_part(b)) + 7.0, 46.0, 20.0) }
+
+@c_fn("rc_pill_draw")
+pub fn rc_pill_draw(this: u64, cmd: u64, dx: f64, dy: f64, dw: f64, dh: f64) {
+    provide { macui.AppKit } {
+        let b = macui.bounds(this)
+        let open = open_part(b)
+        let st = audio_snapshot()
+        let radius = 16.0 - 3.0 * open
+        macui.pill(b.inset(0.5, 0.5), radius, macui.rgb(0.108, 0.108, 0.124, 1.0), macui.rgb(0.225, 0.225, 0.255, 1.0), 1.0)
+
+        // Header bar at the top: all there is of the small pill
+        let hh = header_height(open)
+        let hy = b.h - hh
+
+        // Pulsing red recording indicator dot
+        let dot_col = macui.col_primary()
+        macui.fill_oval(macui.rect(12.0, hy + std.f64.floor((hh - 8.0) * 0.5), 8.0, 8.0), dot_col)
+
+        // Live 10-bar audio waveform
+        let n_bars: u64 = 10
+        let bw = 2.2
+        let gap = 2.4
+        let wx = 28.0
+        for i in 0u64..n_bars {
+            let widx = if st.waveform.len() >= 24 { 14 + i } else { 0 }
+            let amp = if st.recording && widx < st.waveform.len() && st.waveform[widx] > 0.02f32 {
+                st.waveform[widx].to_f64()
+            } else {
+                let ph = (i.to_f64() - 4.5) / 4.5
+                0.28 + 0.45 * (1.0 - ph * ph)
+            }
+            let bh = std.f64.max(3.5, amp * 16.0)
+            let bx = wx + i.to_f64() * (bw + gap)
+            let by = hy + (hh - bh) * 0.5
+            macui.fill_round(macui.rect(bx, by, bw, bh), 1.1, dot_col)
+        }
+
+        // Elapsed timer in monospaced digits
+        let t_str = macui.ns(format_mmss(st.seconds()))
+        macui.draw_centered(t_str, 82.0, hy * 2.0 + hh, macui.attrs(macui.digits(12.0, macui.SEMIBOLD), macui.col_text()))
+
+        // Language badge
+        let l_txt = if st.language.is_empty() || st.language == "auto" { "AUTO" } else { std.text.upper(st.language) }
+        let l_x = COMPACT_W - 42.0 + 8.0 * open
+        let l_r = macui.rect(l_x, hy + (hh - 17.0) * 0.5, 34.0, 17.0)
+        macui.pill(l_r, 4.5, macui.rgb(0.165, 0.165, 0.188, 1.0), macui.rgb(0.25, 0.25, 0.28, 1.0), 0.7)
+        let l_attr = macui.attrs(macui.font(9.5, macui.SEMIBOLD), macui.col_muted())
+        let l_ns = macui.ns(l_txt)
+        let l_sz = macui.measure(l_ns, l_attr)
+        macui.draw_text(l_ns, l_r.x + std.f64.floor((l_r.w - l_sz.x) * 0.5), l_r.y + std.f64.floor((l_r.h - l_sz.y) * 0.5) + 0.5, l_attr)
+
+        let a = stop_shown(open)
+        if a > 0.0 {
+            macui.save_state()
+            macui.clip_to(macui.round_rect(b.inset(1.0, 1.0), radius - 1.0))
+            // Stop button in top-right of expanded pill (matches Lancet/Recor primary red button)
+            let sr = stop_rect(b)
+            macui.fill_round(sr, 6.0, macui.rgb(0.910, 0.310, 0.267, a))
+            let stop_attr = macui.attrs(macui.font(11.0, macui.SEMIBOLD), macui.rgb(0.985, 0.985, 0.992, a))
+            let stop_ns = macui.lit(c"Stop")
+            let stop_sz = macui.measure(stop_ns, stop_attr)
+            macui.draw_text(stop_ns, sr.x + std.f64.floor((sr.w - stop_sz.x) * 0.5), sr.y + std.f64.floor((sr.h - stop_sz.y) * 0.5) + 0.5, stop_attr)
+
+            // Hairline divider
+            macui.fill_with(macui.rgb(0.19, 0.19, 0.215, a))
+            macui.AppKit.rect_fill(macui.rect(12.0, hy, b.w - 24.0, 1.0))
+
+            // Speaker chip + Live TinyASR Transcript body
+            let (who, saying) = st.speaking()
+            let spk = if !who.is_empty() { who } else if st.live_lines.is_empty() { "Me" } else { st.live_lines[st.live_lines.len() - 1].speaker.clone() }
+            let last = if st.live_lines.is_empty() { "" } else { st.live_lines[st.live_lines.len() - 1].text.clone() }
+            let preview = if !st.last_error.is_empty() { st.last_error.clone() }
+                else if !saying.is_empty() { tail_words(saying, 140) }
+                else if !last.is_empty() { tail_words(last, 140) }
+                else { "Listening…" }
+            let spk_r = macui.rect(14.0, hy - 23.0, 34.0, 16.0)
+            macui.pill(spk_r, 4.0, macui.rgb(0.24, 0.125, 0.135, a), macui.rgb(0.45, 0.20, 0.20, a), 0.7)
+            let spk_attr = macui.attrs(macui.font(10.0, macui.SEMIBOLD), macui.rgb(0.933, 0.933, 0.945, a))
+            let spk_ns = macui.ns(spk)
+            let spk_sz = macui.measure(spk_ns, spk_attr)
+            macui.draw_text(spk_ns, spk_r.x + std.f64.floor((spk_r.w - spk_sz.x) * 0.5), spk_r.y + std.f64.floor((spk_r.h - spk_sz.y) * 0.5) + 0.5, spk_attr)
+
+            let hint_r = macui.rect(56.0, hy - 22.0, EXPAND_W - 70.0, 15.0)
+            macui.draw_text_in(
+                macui.lit(c"Live transcript · drag to move"),
+                hint_r,
+                macui.attrs_para(macui.font(10.5, macui.REGULAR), macui.rgb(0.565, 0.565, 0.605, a), 0, 4),
+            )
+
+            // laid out for the open size, so the lines don't break differently on the way
+            let body_r = macui.rect(14.0, hy - 68.0, EXPAND_W - 28.0, 40.0)
+            macui.draw_text_in(
+                macui.ns(preview),
+                body_r,
+                macui.attrs_para(macui.font(12.5, macui.REGULAR), macui.rgb(0.933, 0.933, 0.945, a), 0, 0),
+            )
+            macui.restore_state()
+        }
+    }
+}
+
+// ---- Meeting-Detected Prompt Pill (below menu bar icon) ----
+
+priv const PROMPT_W: f64 = 278.0
+priv const PROMPT_H: f64 = 36.0
+
+priv fn prompt_panel() -> u64 needs { macui.AppKit } { macui.global(c"rcPromptPillWin") }
+priv fn prompt_view() -> u64 needs { macui.AppKit } { macui.global(c"rcPromptPillView") }
+pub fn meeting_prompt_window() -> u64 needs { macui.AppKit } { prompt_panel() }
+
+pub fn show_meeting_prompt_pill(title: str) needs { macui.AppKit } {
+    let win = prompt_panel()
+    if win == 0 {
+        let anchor = pill_default_top_center()
+        let r = macui.rect(std.f64.floor(anchor.x - PROMPT_W * 0.5), std.f64.floor(anchor.y - PROMPT_H), PROMPT_W, PROMPT_H)
+        win = macui.window_new(c"NSPanel", r, 128)
+        macui.float_window(win, 31)
+        macui.call1(win, c"setMovableByWindowBackground:", 1)
+        macui.call1(win, c"setCollectionBehavior:", 265)
+        macui.call1(win, c"setAppearance:", macui.dark())
+
+        let v = macui.view_new(c"RecorPromptPill", macui.rect(0.0, 0.0, PROMPT_W, PROMPT_H))
+        macui.call1(win, c"setContentView:", v)
+        macui.set_global(c"rcPromptPillWin", win)
+        macui.set_global(c"rcPromptPillView", v)
+    }
+    let v = prompt_view()
+    macui.set_prop(v, c"rcPromptTitle", macui.ns(if title.is_empty() { "Meeting Detected" } else { title }))
+    macui.call(win, c"orderFrontRegardless")
+    macui.redraw(v)
+}
+
+pub fn hide_meeting_prompt_pill() needs { macui.AppKit } {
+    let win = prompt_panel()
+    if win != 0 { macui.hide(win) }
+}
+
+@c_fn("rc_prompt_draw")
+pub fn rc_prompt_draw(this: u64, cmd: u64, dx: f64, dy: f64, dw: f64, dh: f64) {
+    provide { macui.AppKit } {
+        let b = macui.bounds(this)
+        let r = b.h * 0.5
+        macui.pill(b.inset(0.5, 0.5), r, macui.rgb(0.108, 0.108, 0.124, 1.0), macui.rgb(0.225, 0.225, 0.255, 1.0), 1.0)
+
+        // Green live-call indicator dot
+        macui.fill_oval(macui.rect(13.0, std.f64.floor((b.h - 8.0) * 0.5), 8.0, 8.0), macui.col_green())
+
+        // Detected meeting title
+        let t_ns = macui.prop(this, c"rcPromptTitle")
+        let title = if t_ns != 0 { t_ns } else { macui.lit(c"Meeting Detected") }
+        let title_r = macui.rect(28.0, 10.0, b.w - 130.0, 16.0)
+        macui.draw_text_in(
+            title,
+            title_r,
+            macui.attrs_para(macui.font(12.0, macui.MEDIUM), macui.col_text(), 0, 4),
+        )
+
+        // Red Record action pill
+        let rec_r = macui.rect(b.w - 94.0, 7.0, 62.0, 22.0)
+        macui.fill_round(rec_r, 11.0, macui.col_primary())
+        let rec_attr = macui.attrs(macui.font(11.0, macui.SEMIBOLD), macui.rgb(0.985, 0.985, 0.992, 1.0))
+        let rec_ns = macui.lit(c"Record")
+        let rec_sz = macui.measure(rec_ns, rec_attr)
+        macui.draw_text(
+            rec_ns,
+            rec_r.x + std.f64.floor((rec_r.w - rec_sz.x) * 0.5),
+            rec_r.y + std.f64.floor((rec_r.h - rec_sz.y) * 0.5) + 0.5,
+            rec_attr,
+        )
+
+        // Subtle dismiss X button on far right
+        let x_attr = macui.attrs(macui.font(13.0, macui.REGULAR), macui.col_muted())
+        let x_ns = macui.lit(c"×")
+        let x_sz = macui.measure(x_ns, x_attr)
+        macui.draw_text(
+            x_ns,
+            b.w - 22.0 + std.f64.floor((14.0 - x_sz.x) * 0.5),
+            std.f64.floor((b.h - x_sz.y) * 0.5) + 0.5,
+            x_attr,
+        )
+    }
+}
+
+@c_fn("rc_prompt_click")
+pub fn rc_prompt_click(this: u64, cmd: u64, event: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys, tinyasr.Blas } {
+            let b = macui.bounds(this)
+            let pt = macui.event_point(this, event)
+            // Far-right dismiss hitbox
+            if pt.x >= b.w - 28.0 {
+                dismiss_meeting_prompt()
+                return
+            }
+            // Clicking Record button or pill body opens Recor and starts recording immediately
+            if pt.x >= b.w - 98.0 || macui.msg(event, c"clickCount") >= 1 {
+                let t_ns = macui.prop(this, c"rcPromptTitle")
+                let title = if t_ns != 0 { macui.text_of(t_ns) } else { "" }
+                let _ = record_new_note(title, "")
+            }
+        }
+    }
+}
+
+pub fn install_pill_classes() needs { macui.AppKit, RecorSys } {
+    let p = macui.class_begin(c"RecorLivePill", c"NSView")
+    if p != 0 {
+        macui.method(p, c"drawRect:", macui.DRAW, RecorSys.pill_draw_cb().raw())
+        let h = RecorSys.pill_hover_cb().raw()
+        macui.method(p, c"mouseEntered:", macui.VOID_OBJ, h)
+        macui.method(p, c"mouseExited:", macui.VOID_OBJ, h)
+        macui.method(p, c"mouseMoved:", macui.VOID_OBJ, h)
+        macui.method(p, c"mouseDown:", macui.VOID_OBJ, RecorSys.pill_click_cb().raw())
+        macui.AppKit.register_class(p)
+    }
+    let pr = macui.class_begin(c"RecorPromptPill", c"NSView")
+    if pr != 0 {
+        macui.method(pr, c"drawRect:", macui.DRAW, RecorSys.prompt_draw_cb().raw())
+        macui.method(pr, c"mouseDown:", macui.VOID_OBJ, RecorSys.prompt_click_cb().raw())
+        macui.AppKit.register_class(pr)
+    }
+}

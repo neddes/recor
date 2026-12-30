@@ -1,0 +1,258 @@
+namespace recor
+
+// Meeting detection without a bot: CoreAudio knows which apps have the microphone open (macOS 14.2+). When
+// one of them is a call app or a browser, a pill below the menu-bar icon offers to record. Dictation tools
+// and other recorders use the microphone too; they aren't on the list, so they don't count.
+
+priv const CA_SYSTEM_OBJ: u32 = 1
+priv const CA_SCOPE_GLOBAL: u32 = 1735159650      // 'glob'
+priv const CA_PROCESS_LIST: u32 = 1886548771      // 'prs#'
+priv const CA_PROCESS_RUNNING_INPUT: u32 = 1885958761 // 'piri'
+priv const CA_PROCESS_BUNDLE_ID: u32 = 1885497700 // 'pbid'
+
+pub struct MeetingDetectState {
+    pub active: bool = false
+    pub app_name: str = ""     // the app of the call in progress
+    pub meeting_title: str = ""
+    pub dismissed: str = ""    // the app whose call the user doesn't want to be asked about (again)
+    pub manual_prompt: bool = false
+    pub idle: u32 = 0          // checks in a row without a call, while one is dismissed
+    pub streak: u32 = 0        // checks in a row that disagree with `app_name`
+}
+
+priv fn detect_box() -> u64 needs { macui.AppKit } {
+    let have = macui.global(c"rcDetectBox")
+    if have != 0 { return have }
+    let made = std.hot.box_new_shared(MeetingDetectState {})
+    macui.set_global_word(c"rcDetectBox", made)
+    made
+}
+
+pub fn detect_snapshot() -> MeetingDetectState needs { macui.AppKit } {
+    let b = detect_box()
+    loop {
+        let got = std.hot.try_with_box<MeetingDetectState, MeetingDetectState>(b) { s => s.clone() }
+        if got is .Some(st) { return st }
+    }
+}
+
+pub fn edit_detect(f: (mut MeetingDetectState) -> () from { f }) needs { macui.AppKit } {
+    let b = detect_box()
+    loop {
+        let done = std.hot.try_with_box_mut<MeetingDetectState, bool>(b) { s =>
+            f(mut s)
+            true
+        }
+        if done is .Some(_) { return }
+    }
+}
+
+priv fn global_address(selector: u32) -> AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress { selector, scope: CA_SCOPE_GLOBAL, element: 0 }
+}
+
+/// Bundle ids of the apps that have a microphone open right now.
+pub fn mic_users() -> Vec<str> needs { macui.AppKit, RecorSys } {
+    let size: u32 = 0
+    if RecorSys.ca_get_prop_size(CA_SYSTEM_OBJ, global_address(CA_PROCESS_LIST), 0, 0, mut size) != 0 { return [] }
+    let ids = Vec.filled<u32>((size / 4).to_u64(), 0)
+    if ids.is_empty() { return [] }
+    let n = ids.len()
+    if RecorSys.ca_get_prop_list(CA_SYSTEM_OBJ, global_address(CA_PROCESS_LIST), 0, 0, mut size, mut ids.items.slice_mut(0, n)) != 0 { return [] }
+    let out: Vec<str> = []
+    for i in 0u64..std.num.min(n, (size / 4).to_u64()) {
+        let running: u32 = 0
+        let four: u32 = 4
+        if RecorSys.ca_get_prop_u32(ids[i], global_address(CA_PROCESS_RUNNING_INPUT), 0, 0, mut four, mut running) != 0 || running == 0 { continue }
+        let name: u64 = 0
+        let eight: u32 = 8
+        if RecorSys.ca_get_prop_u64(ids[i], global_address(CA_PROCESS_BUNDLE_ID), 0, 0, mut eight, mut name) != 0 || name == 0 { continue }
+        out.push(macui.text_of(name))
+        macui.AppKit.cf_release(name)
+    }
+    out
+}
+
+/// The call app behind a bundle id: its name, what to call the meeting, and whether it is a browser (whose
+/// window title says more). `.None` for anything that isn't used for calls.
+pub fn call_app(bundle: str) -> Option<(str, str, bool)> {
+    let apps: [(str, str, str); 13] = [
+        ("us.zoom.", "Zoom", "Zoom Meeting"),
+        ("com.microsoft.teams", "Teams", "Microsoft Teams"),
+        ("com.apple.avconferenced", "FaceTime", "FaceTime Call"),
+        ("com.apple.FaceTime", "FaceTime", "FaceTime Call"),
+        ("com.tinyspeck.slackmacgap", "Slack", "Slack Huddle"),
+        ("com.hnc.Discord", "Discord", "Discord Call"),
+        ("Cisco-Systems.Spark", "Webex", "Webex Meeting"),
+        ("com.cisco.webex", "Webex", "Webex Meeting"),
+        ("com.webex.", "Webex", "Webex Meeting"),
+        ("net.whatsapp.WhatsApp", "WhatsApp", "WhatsApp Call"),
+        ("ru.keepcoder.Telegram", "Telegram", "Telegram Call"),
+        ("org.whispersystems.signal-desktop", "Signal", "Signal Call"),
+        ("com.skype.", "Skype", "Skype Call"),
+    ]
+    for a in apps { if bundle.starts_with(a.0) { return .Some((a.1.clone(), a.2.clone(), false)) } }
+    let browsers: [(str, str); 10] = [
+        ("com.google.Chrome", "Google Chrome"),
+        ("com.apple.WebKit", "Safari"),
+        ("com.apple.Safari", "Safari"),
+        ("company.thebrowser.dia", "Dia"),
+        ("company.thebrowser.", "Arc"),
+        ("com.microsoft.edgemac", "Microsoft Edge"),
+        ("org.mozilla.", "Firefox"),
+        ("com.brave.Browser", "Brave Browser"),
+        ("com.operasoftware.", "Opera"),
+        ("com.vivaldi.Vivaldi", "Vivaldi"),
+    ]
+    for b in browsers { if bundle.starts_with(b.0) { return .Some((b.1.clone(), "Call in ${b.1}", true)) } }
+    .None
+}
+
+/// The meeting service in a browser window's title, or "".
+pub fn meeting_in_title(title: str) -> str {
+    let low = std.text.lower(title)
+    if low.starts_with("meet - ") || low.starts_with("meet – ") || low.contains("google meet") { return "Google Meet" }
+    if low.contains("zoom meeting") || low.contains("zoom workplace") { return "Zoom Meeting" }
+    if low.contains("microsoft teams") { return "Microsoft Teams" }
+    if low.contains("huddle") { return "Slack Huddle" }
+    if low.contains("whereby") { return "Whereby Call" }
+    if low.contains("riverside") { return "Riverside Call" }
+    if low.contains("cal video") { return "Cal.com Call" }
+    ""
+}
+
+/// What a browser's windows are titled. Needs the Screen Recording permission; without it there is nothing.
+priv fn meeting_in_windows(owner: str) -> str needs { macui.AppKit, RecorSys } {
+    // kCGWindowListOptionAll: the call may be on another space or behind other windows
+    let list = RecorSys.cg_window_list(0, 0)
+    if list == 0 { return "" }
+    let found = ""
+    for i in 0u64..macui.count(list) {
+        let d = macui.at(list, i)
+        if macui.text_of(macui.msg1(d, c"objectForKey:", macui.lit(c"kCGWindowOwnerName"))) != owner { continue }
+        found = meeting_in_title(macui.text_of(macui.msg1(d, c"objectForKey:", macui.lit(c"kCGWindowName"))))
+        if !found.is_empty() { break }
+    }
+    macui.AppKit.cf_release(list)
+    found
+}
+
+/// The call in progress as (app, title), or `.None`.
+pub fn current_call() -> Option<(str, str)> needs { macui.AppKit, RecorSys } {
+    for bundle in mic_users() {
+        if call_app(bundle) is .Some(hit) {
+            let (app, title, browser) = hit
+            let better = if browser { meeting_in_windows(app) } else { "" }
+            return .Some((app, if better.is_empty() { title } else { better }))
+        }
+    }
+    .None
+}
+
+/// Starts recording into a new note, named after `custom_title` or the detected call. Used by the prompt
+/// pill, the menu bar, the global shortcut and `recor record start`. Returns the note's id, or "" when
+/// nothing is being recorded (see `last_error`).
+pub fn record_new_note(custom_title: str, lang: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, macui.AppKit, RecorSys } {
+    hide_meeting_prompt_pill()
+    let st = detect_snapshot()
+    let title = if !custom_title.is_empty() {
+        custom_title.clone()
+    } else if (st.active || st.manual_prompt) && !st.meeting_title.is_empty() {
+        st.meeting_title.clone()
+    } else {
+        "Meeting"
+    }
+    let before = ui_state().active_note_id
+    let note = create_new_note(title)
+    if note.id.is_empty() {
+        start_failed("Can't write to ${notes_dir(recor_home())}")
+        return ""
+    }
+    start_recording(note.id, lang)
+    let aud = audio_snapshot()
+    if !aud.recording && !aud.waiting {
+        let _ = delete_note(note.id)
+        edit_ui() { u => u.active_note_id = before.clone() }
+        show_workspace()
+        return ""
+    }
+    show_workspace()
+    note.id
+}
+
+pub fn dismiss_meeting_prompt() needs { macui.AppKit } {
+    edit_detect() { d =>
+        if !d.manual_prompt { d.dismissed = d.app_name.clone() }
+        d.manual_prompt = false
+    }
+    hide_meeting_prompt_pill()
+}
+
+/// No prompt for the call that is going on now; the next one gets it again.
+pub fn dismiss_current_call() needs { macui.AppKit, RecorSys } {
+    let app = if current_call() is .Some(c) { c.0.clone() } else { "" }
+    edit_detect() { d =>
+        d.dismissed = if app.is_empty() { d.app_name.clone() } else { app.clone() }
+        d.manual_prompt = false
+    }
+    hide_meeting_prompt_pill()
+}
+
+/// What a check that finds `app` in a call ("" for none) changes. Two checks in a row have to agree, so a
+/// short sound check or a reconnect doesn't count. True when the prompt has to be shown or hidden.
+pub fn note_call(mut d: MeetingDetectState, app: str, title: str) -> bool {
+    if app == d.app_name {
+        d.streak = 0
+        // no call, twice in a row: whatever was dismissed is over
+        if !app.is_empty() || d.dismissed.is_empty() { d.idle = 0; return false }
+        d.idle += 1
+        if d.idle >= 2 { d.dismissed = ""; d.idle = 0 }
+        return false
+    }
+    d.streak += 1
+    if d.streak < 2 { return false }
+    d.streak = 0
+    d.idle = 0
+    d.app_name = app.clone()
+    d.meeting_title = title.clone()
+    d.active = !app.is_empty()
+    if d.dismissed != app { d.dismissed = "" }
+    true
+}
+
+pub fn start_meeting_detector() needs { macui.AppKit, RecorSys } {
+    if macui.global(c"rcDetectTimer") != 0 { return }
+    let t = macui.AppKit.d1m2(
+        macui.cls(c"NSTimer"),
+        macui.sel(c"scheduledTimerWithTimeInterval:repeats:block:"),
+        3.0, 1, macui.block(RecorSys.detect_tick_cb().raw(), 0),
+    )
+    macui.set_global(c"rcDetectTimer", t)
+}
+
+@c_fn("rc_detect_tick")
+pub fn rc_detect_tick(b: u64, timer: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys } {
+            let s = load_settings()
+            let aud = audio_snapshot()
+            let cur = detect_snapshot()
+
+            if aud.recording {
+                hide_meeting_prompt_pill()
+                return
+            }
+            if cur.manual_prompt { return }
+            if !s.detect_meetings {
+                hide_meeting_prompt_pill()
+                return
+            }
+
+            let (app, title) = current_call() ?? ("", "")
+            let changed = false
+            edit_detect() { d => changed = note_call(mut d, app, title) }
+            if !changed { return }
+            if app.is_empty() || detect_snapshot().dismissed == app { hide_meeting_prompt_pill() } else { show_meeting_prompt_pill(title) }
+        }
+    }
+}

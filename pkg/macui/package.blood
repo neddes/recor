@@ -1,0 +1,22 @@
+Package {
+    name: "macui"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: [
+            "mui_*",
+            "objc_*", "sel_registerName", "class_*", "NS*", "CG*", "CFRelease", "dispatch_*",
+            "GetApplicationEventTarget", "InstallEventHandler", "GetEventParameter",
+            "RegisterEventHotKey", "UnregisterEventHotKey",
+            "calloc", "free", "memcpy", "strlen", "dlsym", "getpid", "arc4random"
+        ]
+        macos: Link {
+            frameworks: [
+                "Cocoa",
+                "Carbon",
+                "QuartzCore",
+                "CoreGraphics",
+                "ImageIO"
+            ]
+        }
+    }
+}

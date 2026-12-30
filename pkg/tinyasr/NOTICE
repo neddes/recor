@@ -1,0 +1,14 @@
+This package is a port to Blood of TinyASR and TinyLID by Telegram, licensed under the Apache License 2.0
+(see LICENSE):
+
+  https://github.com/dkaraush/tinyasr
+  https://huggingface.co/TelegramMessenger/TinyASR
+
+It is a rewrite of the parts that run the models: features, weight formats, encoders, decoding, voice and
+language detection, and splitting speech into sentences. The changes are the language and structure of the
+code, and the mixing of several languages in one recording.
+
+The models are not in this repository. Recor downloads them from the Hugging Face page above. They were
+trained mainly on YODAS v3 (ESPnet, CC BY 3.0). Voice detection uses Silero VAD (MIT):
+
+  https://github.com/snakers4/silero-vad

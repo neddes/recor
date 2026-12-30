@@ -1,0 +1,219 @@
+namespace tinyasr
+
+// Kaldi log-mel filterbank matching sherpa-onnx / Telegram TinyASR:
+// 25 ms povey window every 10 ms (400 samples, shift 160), DC offset removed,
+// pre-emphasis 0.97, 512-point real FFT -> power spectrum, 80 mel bins 20..7600 Hz,
+// snip_edges = false (mirror padding at both ends).
+
+pub const FBANK_BINS: u64 = 80
+priv const WIN_LEN: u64 = 400
+priv const SHIFT: u64 = 160
+priv const FFT_N: u64 = 512
+priv const HALF_N: u64 = 256
+
+priv struct MelFilter {
+    pub first: u64
+    pub weights: Vec<f32>
+}
+
+pub struct Fbank {
+    window: Vec<f32>
+    mel: Vec<MelFilter>
+    tw_re: Vec<f32>
+    tw_im: Vec<f32>
+}
+
+priv fn mel_scale(f: f64) -> f64 {
+    1127.0 * std.f64.ln(1.0 + f / 700.0)
+}
+
+pub fn Fbank.new() -> Fbank {
+    let window = Vec.with_capacity<f32>(WIN_LEN)
+    for i in 0u64..WIN_LEN {
+        let base = 0.5 - 0.5 * std.f64.cos(2.0 * std.f64.PI * i.to_f64() / (WIN_LEN - 1).to_f64())
+        let w = if base <= 0.0 { 0.0 } else { std.f64.pow(base, 0.85) }
+        window.push(w.to_f32())
+    }
+
+    let lo = mel_scale(20.0)
+    let hi = mel_scale(7600.0)
+    let delta = (hi - lo) / (FBANK_BINS + 1).to_f64()
+    let mel = Vec.with_capacity<MelFilter>(FBANK_BINS)
+    for b in 0u64..FBANK_BINS {
+        let l = lo + b.to_f64() * delta
+        let c = lo + (b + 1).to_f64() * delta
+        let r = lo + (b + 2).to_f64() * delta
+        let first: u64 = 999999
+        let weights: Vec<f32> = []
+        for i in 0u64..HALF_N {
+            let m = mel_scale(i.to_f64() * 16000.0 / FFT_N.to_f64())
+            if m > l && m < r {
+                if first == 999999 { first = i }
+                let val = if m <= c { (m - l) / (c - l) } else { (r - m) / (r - c) }
+                weights.push(val.to_f32())
+            }
+        }
+        if first == 999999 { first = 0 }
+        mel.push(MelFilter { first, weights })
+    }
+
+    let tw_re = Vec.with_capacity<f32>(HALF_N)
+    let tw_im = Vec.with_capacity<f32>(HALF_N)
+    for k in 0u64..HALF_N {
+        let a = -2.0 * std.f64.PI * k.to_f64() / FFT_N.to_f64()
+        tw_re.push(std.f64.cos(a).to_f32())
+        tw_im.push(std.f64.sin(a).to_f32())
+    }
+
+    Fbank { window, mel, tw_re, tw_im }
+}
+
+pub fn fbank_num_frames(n: u64) -> u64 {
+    (n + SHIFT / 2) / SHIFT
+}
+
+pub fn fbank_num_ready(n: u64) -> u64 {
+    if n < 280 { 0 } else { (n - 280) / SHIFT + 1 }
+}
+
+priv fn fft_half(fb: Fbank, mut re: [f32], mut im: [f32]) {
+    let j: u64 = 0
+    for i in 1u64..HALF_N {
+        let bit = HALF_N >> 1
+        while (j & bit) != 0 {
+            j ^= bit
+            bit >>= 1
+        }
+        j |= bit
+        if i < j {
+            let tr = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti = im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+    }
+    let len: u64 = 2
+    while len <= HALF_N {
+        let step = FFT_N / len
+        let half = len / 2
+        let s: u64 = 0
+        while s < HALF_N {
+            for k in 0u64..half {
+                let twi = k * step
+                let c = fb.tw_re[twi]
+                let d = fb.tw_im[twi]
+                let a = s + k
+                let b = a + half
+                let xr = re[b] * c - im[b] * d
+                let xi = re[b] * d + im[b] * c
+                re[b] = re[a] - xr
+                im[b] = im[a] - xi
+                re[a] += xr
+                im[a] += xi
+            }
+            s += len
+        }
+        len <<= 1
+    }
+}
+
+pub fn Fbank.frame(fb: Fbank, x: [f32], off: u64, frame_idx: u64, mut out: [f32]) {
+    let total_n = (off + x.len()).to_i64()
+    if total_n <= 0 {
+        for b in 0u64..FBANK_BINS { out[b] = -15.942385f32 }
+        return
+    }
+    let start = (frame_idx * SHIFT).to_i64() + (SHIFT / 2).to_i64() - (WIN_LEN / 2).to_i64()
+    let w = Vec.filled<f32>(WIN_LEN, 0.0f32)
+    if start >= off.to_i64() && (start.to_u64() + WIN_LEN) <= off + x.len() {
+        let s0 = start.to_u64() - off
+        for j in 0u64..WIN_LEN { w[j] = x[s0 + j] }
+    } else {
+        for j in 0u64..WIN_LEN {
+            let s = start + j.to_i64()
+            while s < 0 || s >= total_n {
+                s = if s < 0 { -s - 1 } else { 2 * total_n - 1 - s }
+            }
+            let idx = s.to_u64() - off
+            w[j] = if idx < x.len() { x[idx] } else { 0.0f32 }
+        }
+    }
+
+    let sum = 0.0f32
+    for j in 0u64..WIN_LEN { sum += w[j] }
+    let mean = sum / WIN_LEN.to_f32()
+    for j in 0u64..WIN_LEN { w[j] -= mean }
+
+    let j = WIN_LEN - 1
+    while j >= 1 {
+        w[j] -= 0.97f32 * w[j - 1]
+        j -= 1
+    }
+    w[0] -= 0.97f32 * w[0]
+
+    let re = Vec.filled<f32>(HALF_N, 0.0f32)
+    let im = Vec.filled<f32>(HALF_N, 0.0f32)
+    for k in 0u64..(WIN_LEN / 2) {
+        re[k] = w[2 * k] * fb.window[2 * k]
+        im[k] = w[2 * k + 1] * fb.window[2 * k + 1]
+    }
+    fft_half(fb, mut re.items.slice_mut(0, HALF_N), mut im.items.slice_mut(0, HALF_N))
+
+    let pow = Vec.filled<f32>(HALF_N, 0.0f32)
+    let x0 = re[0] + im[0]
+    pow[0] = x0 * x0
+    let q = HALF_N / 2
+    for k in 1u64..q {
+        let nk = HALF_N - k
+        let zr = re[k]
+        let zi = im[k]
+        let znr = re[nk]
+        let zni = im[nk]
+        let er = 0.5f32 * (zr + znr)
+        let ei = 0.5f32 * (zi - zni)
+        let or_ = 0.5f32 * (zi + zni)
+        let oi = 0.5f32 * (znr - zr)
+        let c = fb.tw_re[k]
+        let s = fb.tw_im[k]
+        let tr = or_ * c - oi * s
+        let ti = or_ * s + oi * c
+        let ar = er + tr
+        let ai = ei + ti
+        let br = er - tr
+        let bi = ti - ei
+        pow[k] = ar * ar + ai * ai
+        pow[nk] = br * br + bi * bi
+    }
+    pow[q] = re[q] * re[q] + im[q] * im[q]
+
+    for b in 0u64..FBANK_BINS {
+        let m = fb.mel.get_view(b)
+        match m {
+            .Some(mf) => {
+                let e = 0.0f32
+                for k in 0u64..mf.weights.len() {
+                    e += mf.weights[k] * pow[mf.first + k]
+                }
+                let clamped = if e < std.f32.EPSILON { std.f32.EPSILON } else { e }
+                out[b] = std.f32.ln(clamped)
+            }
+            .None => out[b] = -15.942385f32
+        }
+    }
+}
+
+pub fn Fbank.frames_at(fb: Fbank, x: [f32], off: u64, lo: u64, hi: u64) -> Vec<f32> {
+    if hi <= lo { return [] }
+    let count = hi - lo
+    let out = Vec.filled<f32>(count * FBANK_BINS, 0.0f32)
+    for i in 0u64..count {
+        fb.frame(x, off, lo + i, mut out.items.slice_mut(i * FBANK_BINS, (i + 1) * FBANK_BINS))
+    }
+    out
+}
+
+pub fn Fbank.frames(fb: Fbank, x: [f32], lo: u64, hi: u64) -> Vec<f32> {
+    fb.frames_at(x, 0, lo, hi)
+}

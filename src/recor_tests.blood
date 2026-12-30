@@ -1,0 +1,329 @@
+namespace recor
+
+test "pack_for_language maps EN, NL, DE, FR cleanly" {
+    assert(pack_for_language("en") == "en-es-it-pt")
+    assert(pack_for_language("nl") == "nl-sv-no-da-is-af")
+    assert(pack_for_language("de") == "fr-de")
+    assert(pack_for_language("fr") == "fr-de")
+}
+
+test "format_mmss formats durations cleanly" {
+    assert(format_mmss(0) == "00:00")
+    assert(format_mmss(65) == "01:05")
+    assert(format_mmss(1940) == "32:20")
+}
+
+test "without a model there are no enhanced notes" {
+    provide { std.sys.Host } {
+        let note = MeetingNote { id: "t1", transcript: [TranscriptLine { text: "We agreed to send the brief to Sam tomorrow." }] }
+        match (try enhance_note(note, Settings { ai_provider: "local" })) {
+            .Ok(text) => assert(text == "nothing")
+            .Err(e) => assert(e.why == NO_MODEL)
+        }
+    }
+}
+
+test "ask_recor returns grounded timestamped citations offline" {
+    provide { std.sys.Host } {
+        let note = MeetingNote {
+            id: "t2",
+            title: "Customer Call",
+            transcript: [
+                TranscriptLine { speaker: "Other", text: "Our quarterly target is ten thousand units.", start_sec: 42.0f32, end_sec: 47.0f32 },
+            ],
+        }
+        let s = Settings { ai_provider: "local" }
+        let ans = ask_recor("What is the quarterly target?", note, [note.clone()], s)
+        assert(ans.contains("00:42"))
+        assert(ans.contains("ten thousand units"))
+    }
+}
+
+test "note_to_markdown includes frontmatter, enhanced notes, and transcript" {
+    let note = MeetingNote {
+        id: "t3",
+        title: "Design Review",
+        created_at: "Today",
+        duration_sec: 90,
+        language: "en",
+        template: "general",
+        user_notes: "- Standardize macui",
+        enhanced_notes: "## Summary\n- Aligned UI tokens",
+        transcript: [
+            TranscriptLine { speaker: "Me", text: "Let's share macui between Lancet and Recor.", start_sec: 5.0f32, end_sec: 9.0f32 },
+        ],
+    }
+    let md = note_to_markdown(note)
+    assert(md.contains("# Design Review"))
+    assert(md.contains("Aligned UI tokens"))
+    assert(md.contains("**Me** (`00:05`)"))
+}
+
+test "dates are ISO 8601 with the local offset, and read well" {
+    let t = std.time.Timestamp { ns: 1798617907000000000 } // 2026-12-30T08:05:07Z
+    let iso = iso_local(t, 3600)
+    assert(iso == "2026-12-30T09:05:07+01:00")
+    assert(iso_local(t, -12600) == "2026-12-30T04:35:07-03:30")
+    assert(compact_stamp(iso) == "20261230-090507")
+    assert(date_label(iso, "2026-12-30T23:00:00+01:00") == "Today, 09:05")
+    assert(date_label(iso, "2026-12-31T00:01:00+01:00") == "30 Dec, 09:05")
+    assert(date_label(iso, "2027-01-02T00:01:00+01:00") == "30 Dec 2026, 09:05")
+    assert(date_label("Just now", iso) == "Just now")
+}
+
+test "note ids can't leave the notes folder" {
+    assert(is_note_id("note-20261230-090507-1234"))
+    assert(!is_note_id(""))
+    assert(!is_note_id("../settings"))
+    assert(!is_note_id("a/b"))
+    assert(!is_note_id("a.b"))
+}
+
+test "only call apps count as a call, whoever else uses the microphone" {
+    assert(call_app("com.granola.app.helper").is_none())
+    assert(call_app("dev.recor.app").is_none())
+    assert(call_app("com.apple.VoiceMemos").is_none())
+    let .Some(slack) = call_app("com.tinyspeck.slackmacgap.helper") else { assert(false); return }
+    assert(slack.1 == "Slack Huddle" && !slack.2)
+    let .Some(safari) = call_app("com.apple.WebKit.GPU") else { assert(false); return }
+    assert(safari.0 == "Safari" && safari.1 == "Call in Safari" && safari.2)
+    let .Some(dia) = call_app("company.thebrowser.dia") else { assert(false); return }
+    assert(dia.0 == "Dia")
+    assert(meeting_in_title("Meet - abc-defg-hij - Google Chrome") == "Google Meet")
+    assert(meeting_in_title("Meeting notes - Google Docs") == "")
+}
+
+test "auto language follows the Mac's languages unless another is near certain" {
+    let nl = languages_of_locale("en-NL")
+    assert(nl.len() == 2 && nl[0] == "en" && nl[1] == "nl")
+    assert(languages_of_locale("nb_NO").len() == 1)
+    assert(languages_of_locale("").is_empty())
+    assert(choose_language(.Some(("nl", 0.6f32)), .Some(("af", 0.7f32))) == "nl")
+    assert(choose_language(.Some(("en", 0.01f32)), .Some(("es", 0.97f32))) == "es")
+    assert(choose_language(.None, .None) == "en")
+}
+
+test "a late or interrupted source is padded back to the clock" {
+    assert(gap_samples(1000000000, 16000) == 0)
+    assert(gap_samples(1000000000, 13000) == 0)         // under a fifth of a second: jitter
+    assert(gap_samples(1000000000, 9000) == 7000)
+    assert(gap_samples(5000000000, 16000) == 64000)
+    assert(gap_samples(1000000000, 32000) == 0)
+}
+
+test "sentences of one speaker join, speakers alternate in time order" {
+    let lines: Vec<TranscriptLine> = [
+        TranscriptLine { speaker: "Me", text: "One.", start_sec: 0.0f32, end_sec: 1.0f32 },
+        TranscriptLine { speaker: "Me", text: "Two.", start_sec: 1.5f32, end_sec: 2.0f32 },
+        TranscriptLine { speaker: "Me", text: "Later.", start_sec: 20.0f32, end_sec: 21.0f32 },
+        TranscriptLine { speaker: "Other", text: "Yes.", start_sec: 3.0f32, end_sec: 4.0f32 },
+    ]
+    let out = merge_lines(lines.view_of())
+    assert(out.len() == 3)
+    assert(out[0].text == "One. Two." && out[1].speaker == "Other" && out[2].text == "Later.")
+}
+
+test "the pill shows the end of a long sentence" {
+    assert(tail_words("short", 20) == "short")
+    let t = tail_words("one two three four five six", 12)
+    assert(t == "… five six")
+}
+
+test "asking quotes other meetings and says when nothing matches" {
+    provide { std.sys.Host } {
+        let old = MeetingNote { id: "a", title: "Budget", transcript: [TranscriptLine { speaker: "Other", text: "The hosting budget is four hundred.", start_sec: 5.0f32, end_sec: 8.0f32 }] }
+        let now = MeetingNote { id: "b", title: "Standup" }
+        let s = Settings { ai_provider: "local" }
+        assert(ask_recor("What was the hosting budget?", now, [now.clone(), old.clone()], s).contains("[Budget · 00:05]"))
+        assert(ask_recor("What about giraffes?", now, [now.clone(), old], s).starts_with("Nothing in your meetings"))
+    }
+}
+
+test "without a key or endpoint nothing is sent anywhere" {
+    assert(api_endpoint(Settings {}, "", "for-other-tools").0.is_empty())
+    assert(!api_endpoint(Settings { ai_provider: "openai" }, "", "k").0.is_empty())
+    assert(!api_endpoint(Settings {}, "k", "").0.is_empty())
+    assert(api_endpoint(Settings { ai_provider: "local", ai_api_key: "k" }, "", "").0.is_empty())
+    assert(api_endpoint(Settings { ai_provider: "custom", ai_endpoint: "http://localhost:1234/v1/" }, "", "").0 == "http://localhost:1234/v1/chat/completions")
+    assert(api_endpoint(Settings { ai_provider: "custom", ai_endpoint: "http://host/own/path" }, "", "").0 == "http://host/own/path")
+}
+
+test "recordings survive on disk, grow, seal and read back" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let r = Recording { id: "rec-1", note_id: "n1", started_at: "2026-12-30T09:00:00+01:00" }
+            assert(save_recording("/h", r))
+            let a: Vec<f32> = Vec.filled<f32>(1000, 0.5f32)
+            assert(write_channel("/h", "rec-1", REC_MIC, 0, a.view_of()))
+            // a write that failed halfway is done again at the same place
+            assert(write_channel("/h", "rec-1", REC_MIC, 1000, [-1.0f32, 1.0f32]))
+            assert(write_channel("/h", "rec-1", REC_MIC, 1000, [-1.0f32, 1.0f32, 0.25f32]))
+            assert(channel_samples("/h", "rec-1", REC_MIC)? == 1003)
+            assert(channel_samples("/h", "rec-1", REC_SYS)? == 0)
+            assert(seal_channel("/h", "rec-1", REC_MIC))
+            let back = read_channel("/h", "rec-1", REC_MIC, 999, 100)?
+            assert(back.len() == 4)
+            assert(std.f32.abs(back[0] - 0.5f32) < 0.001f32 && back[1] < -0.999f32 && back[2] > 0.999f32)
+            // the reason for a failure survives the writer finishing after it
+            assert(mark_recording("/h", "rec-1", NoTranscript { state: "failed", why: "why" }) && seal_recording("/h", "rec-1"))
+            let all = list_recordings("/h")
+            assert(all.len() == 1 && all[0].state == "failed" && all[0].error == "why" && all[0].sealed && all[0].note_id == "n1")
+            assert(remove_recording("/h", "rec-1"))
+            assert(list_recordings("/h").is_empty())
+        }
+    }
+}
+
+test "recordings land in a note in the order they were made, and only once" {
+    let line = TranscriptLine { text: "old", start_sec: 1.0f32, end_sec: 2.0f32 }
+    let n = MeetingNote { id: "n", duration_sec: 5, transcript: [line] }
+    add_recording(mut n, NoteRecording { id: "rec-3", seconds: 30 }, [TranscriptLine { text: "third", start_sec: 3.0f32, end_sec: 4.0f32 }])
+    add_recording(mut n, NoteRecording { id: "rec-2", seconds: 20 }, [TranscriptLine { text: "second", start_sec: 2.0f32, end_sec: 3.0f32 }])
+    add_recording(mut n, NoteRecording { id: "rec-2", seconds: 20 }, [TranscriptLine { text: "again" }])
+    assert(n.duration_sec == 55 && n.transcript.len() == 3 && n.recordings.len() == 2)
+    assert(n.transcript[0].text == "old" && n.transcript[1].text == "second" && n.transcript[2].text == "third")
+    assert(n.transcript[1].start_sec == 7.0f32 && n.transcript[2].start_sec == 28.0f32)
+}
+
+test "a note that can't be read is not a deleted one, and a copied file is a note of its own" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all(notes_dir("/h"))?
+            assert(read_note("/h", "x") is .Missing)
+            std.sys.write_text(note_path("/h", "x"), "{ half a no")?
+            assert(read_note("/h", "x") is .Unreadable)
+            std.sys.write_text(note_path("/h", "copy"), std.json.encode(MeetingNote { id: "first", title: "T" }))?
+            assert(read_note("/h", "copy") is .Found(n) && n.id == "copy" && n.title == "T")
+        }
+    }
+}
+
+test "a dismissed call stays dismissed, the next one is asked about" {
+    let d = MeetingDetectState {}
+    assert(!note_call(mut d, "Zoom", "Zoom Meeting") && note_call(mut d, "Zoom", "Zoom Meeting"))
+    assert(d.active && d.meeting_title == "Zoom Meeting")
+    d.dismissed = "Zoom"
+    assert(!note_call(mut d, "", "") && !note_call(mut d, "Zoom", "Zoom Meeting") && d.dismissed == "Zoom")
+    // straight into another app's call
+    assert(!note_call(mut d, "Teams", "Microsoft Teams") && note_call(mut d, "Teams", "Microsoft Teams"))
+    assert(d.dismissed.is_empty() && d.meeting_title == "Microsoft Teams")
+    // dismissed while a recording ran, and the call ended before it did
+    let e = MeetingDetectState { dismissed: "Zoom" }
+    assert(!note_call(mut e, "", "") && !note_call(mut e, "", "") && e.dismissed.is_empty())
+}
+
+test "every AI service has its own key and address" {
+    let s = Settings { ai_api_key: "openai", ai_endpoint: "https://other/v1", custom_api_key: "other", custom_model: "m" }
+    s.ai_provider = "ollama"
+    assert(api_endpoint(s, "env", "env").1.is_empty() && api_endpoint(s, "", "").0.contains("127.0.0.1"))
+    s.ai_provider = "openai"
+    assert(api_endpoint(s, "", "").0.contains("api.openai.com") && api_endpoint(s, "", "").1 == "openai")
+    s.ai_provider = "custom"
+    assert(api_endpoint(s, "env", "env").0 == "https://other/v1/chat/completions" && api_endpoint(s, "env", "env").1 == "other")
+    let old = Settings { ai_provider: "auto", ai_endpoint: "https://mine/v1", ai_api_key: "k", ai_model: "mm" }
+    normalize_settings(mut old, "/h")
+    assert(old.ai_provider == "custom" && old.custom_api_key == "k" && old.custom_model == "mm" && old.ai_api_key.is_empty())
+}
+
+test "text without spaces keeps its end" {
+    let t = tail_words("日本語の長い文章です", 10)
+    assert(t == "… 章です")
+}
+
+test "an imported file's note is named after the file" {
+    assert(title_of_file("/a/b/Call with Sam.m4a") == "Call with Sam")
+    assert(title_of_file("PTT-2026.01.02.opus") == "PTT-2026.01.02")
+    assert(title_of_file("/a/memo") == "memo")
+    assert(title_of_file("/a/.hidden") == ".hidden")
+}
+
+test "a transcript line without a speaker shows none" {
+    let note = MeetingNote {
+        id: "imp", title: "Memo",
+        transcript: [TranscriptLine { speaker: "", text: "The quarterly target is ten thousand units.", start_sec: 42.0f32, end_sec: 47.0f32 }],
+    }
+    assert(note_transcript_text(note) == "[00:42] The quarterly target is ten thousand units.\n")
+    assert(note_to_markdown(note).contains("`00:42` The quarterly target"))
+    assert(!note_to_markdown(note).contains("****"))
+    provide { std.sys.Host } {
+        let ans = ask_recor("What is the quarterly target?", note, [note.clone()], Settings { ai_provider: "local" })
+        assert(ans.contains("00:42"))
+        assert(!ans.contains("(, "))
+    }
+}
+
+test "both sides of a recording end up in one file, which its note finds" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            assert(save_recording("/h", Recording { id: "rec-1", note_id: "n1" }))
+            assert(write_channel("/h", "rec-1", REC_MIC, 0, [0.5f32, 0.5f32, 0.5f32]))
+            assert(join_channels("/h", "rec-1", "/h/one.wav")?)
+            assert(std.sys.Fs.stat("/h/one.wav")?.len == 44 + 6)
+            assert(write_channel("/h", "rec-1", REC_SYS, 0, [-0.5f32]))
+            assert(join_channels("/h", "rec-1", "/h/both.wav")?)
+            assert(std.sys.Fs.stat("/h/both.wav")?.len == 44 + 12)
+            let note = MeetingNote { id: "n1", recordings: [NoteRecording { id: "rec-1", seconds: 1 }] }
+            assert(kept_audio("/h", "rec-1").is_empty() && note_audio("/h", note).is_empty())
+            std.sys.Fs.make_dir_all(audio_dir("/h"))?
+            std.sys.write_text("/h/.config/recor/audio/rec-1.m4a", "x")?
+            assert(note_audio("/h", note) == ["/h/.config/recor/audio/rec-1.m4a"])
+        }
+    }
+}
+
+test "ids sort by time and nothing takes over an id that is in use" {
+    assert(new_id("rec", "2026-12-30T09:05:07+01:00", 0x3fa85f642c1bu64) == "rec-20261230-090507-3fa85f642c1b")
+    assert(is_note_id(new_id("note", "2026-12-30T09:05:07+01:00", 18446744073709551615u64)))
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            assert(claim_recording("/h", "rec-1"))
+            assert(!claim_recording("/h", "rec-1"))
+            std.sys.Fs.make_dir_all(audio_dir("/h"))?
+            std.sys.write_text("/h/.config/recor/audio/rec-2.m4a", "x")?
+            assert(!claim_recording("/h", "rec-2"))
+        }
+    }
+}
+
+test "audio that isn't put away yet is still the note's" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            assert(save_recording("/h", Recording { id: "rec-1", note_id: "n1", sealed: true, state: "failed" }))
+            assert(write_channel("/h", "rec-1", REC_MIC, 0, [0.5f32]))
+            let note = MeetingNote { id: "n1", recordings: [NoteRecording { id: "rec-1", seconds: 1 }] }
+            assert(note_audio("/h", note) == [channel_path("/h", "rec-1", REC_MIC)])
+        }
+    }
+}
+
+test "a silent import takes its note along only when nothing else is in it" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let silent = Recording { id: "rec-1", note_id: "n1", source: "a.m4a", sealed: true }
+            let other = Recording { id: "rec-2", note_id: "n1" }
+            std.sys.Fs.make_dir_all(notes_dir("/h"))?
+            assert(write_note("/h", MeetingNote { id: "n1" }))
+            assert(save_recording("/h", silent) && save_recording("/h", other))
+            assert(drop_import("/h", silent, true))
+            assert(load_recording("/h", "rec-1") is .None && load_recording("/h", "rec-2") is .Some(_))
+            assert(read_note("/h", "n1") is .Found(_))
+            assert(remove_recording("/h", "rec-2") && save_recording("/h", silent))
+            assert(drop_import("/h", silent, true))
+            assert(read_note("/h", "n1") is .Missing)
+        }
+    }
+}
+
+test "an import that was cut off is cleared, a recording never" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            for id in ["rec-1", "rec-2", "rec-3"] { assert(claim_recording("/h", id) && write_channel("/h", id, REC_MIC, 0, [0.5f32])) }
+            std.sys.write_text(import_lock_path("/h", "rec-1"), "")?
+            std.sys.write_text(import_lock_path("/h", "rec-2"), "")?
+            assert(save_recording("/h", Recording { id: "rec-2", note_id: "n1" }))
+            clear_cut_off_imports("/h")
+            assert(!std.sys.Fs.exists(recording_dir("/h", "rec-1"))?)
+            assert(std.sys.Fs.exists(recording_dir("/h", "rec-2"))? && std.sys.Fs.exists(recording_dir("/h", "rec-3"))?)
+        }
+    }
+}

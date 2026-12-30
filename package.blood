@@ -1,0 +1,33 @@
+Package {
+    name: "recor"
+    version: "0.1.0"
+    entry: "recor.main"
+    deps: [
+        Dep { name: "macui", allow_ffi: true }
+        Dep { name: "tinyasr", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "rc_*",
+            "objc_*", "sel_registerName", "class_*", "NS*", "CG*", "CFRelease", "dispatch_*",
+            "AudioQueue*", "AudioObjectGetPropertyData*", "CMSampleBuffer*", "CMBlockBuffer*", "mach_timebase_info",
+            "GetApplicationEventTarget", "InstallEventHandler", "GetEventParameter",
+            "RegisterEventHotKey", "UnregisterEventHotKey",
+            "calloc", "free", "memcpy", "strlen", "dlsym", "getpid", "getppid", "arc4random"
+        ]
+        macos: Link {
+            frameworks: [
+                "Cocoa",
+                "Carbon",
+                "QuartzCore",
+                "CoreGraphics",
+                "ScreenCaptureKit",
+                "CoreMedia",
+                "CoreAudio",
+                "AudioToolbox",
+                "AVFoundation",
+                "Accelerate"
+            ]
+        }
+    }
+}

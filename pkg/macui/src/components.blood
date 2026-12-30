@@ -1,0 +1,583 @@
+namespace macui
+
+// Standardized UI components, controls, windows, menu bar helpers, notification pill,
+// and global shortcut formatting shared across Lancet and Echo.
+
+// Autoresizing masks.
+pub const STICK_RIGHT: u64 = 1
+pub const GROW_W: u64 = 2
+pub const STICK_LEFT: u64 = 4
+pub const STICK_TOP: u64 = 8
+pub const GROW_H: u64 = 16
+pub const STICK_BOTTOM: u64 = 32
+
+// NSEvent modifier flags.
+pub const SHIFT: u64 = 131072
+pub const CONTROL: u64 = 262144
+pub const OPTION: u64 = 524288
+pub const CMD: u64 = 1048576
+
+pub fn stretch(v: u64, how: u64) needs { AppKit } { call1(v, c"setAutoresizingMask:", how) }
+pub fn bounds(v: u64) -> Rect needs { AppKit } { rect_of(v, c"bounds") }
+pub fn redraw(v: u64) needs { AppKit } { call1(v, c"setNeedsDisplay:", 1) }
+pub fn add(parent: u64, child: u64) needs { AppKit } { call1(parent, c"addSubview:", child) }
+pub fn hide(window: u64) needs { AppKit } { call1(window, c"orderOut:", 0) }
+pub fn event_point(this: u64, event: u64) -> Pt needs { AppKit } {
+    AppKit.p1m1_p(this, sel(c"convertPoint:fromView:"), size_of(event, c"locationInWindow"), 0)
+}
+pub fn clear_views(host: u64) needs { AppKit } {
+    let subs = msg(msg(host, c"subviews"), c"copy")
+    let _ = AppKit.autorelease(subs)
+    for i in 0..count(subs) { call(at(subs, i), c"removeFromSuperview") }
+}
+pub fn layer(v: u64) -> u64 needs { AppKit } {
+    call1(v, c"setWantsLayer:", 1)
+    msg(v, c"layer")
+}
+pub fn backdrop(v: u64, color: u64) needs { AppKit } { call1(layer(v), c"setBackgroundColor:", msg(color, c"CGColor")) }
+pub fn border(v: u64, w: f64, color: u64) needs { AppKit } {
+    let l = layer(v)
+    call_num(l, c"setBorderWidth:", w)
+    call1(l, c"setBorderColor:", msg(color, c"CGColor"))
+}
+pub fn round_layer(v: u64, radius: f64) needs { AppKit } { call_num(layer(v), c"setCornerRadius:", radius) }
+pub fn block_view(parent: u64, r: Rect, color: u64) -> u64 needs { AppKit } {
+    let v = view_new(c"NSView", r)
+    backdrop(v, color)
+    add(parent, v)
+    v
+}
+
+// ---- Cards & Surfaces ----
+
+/// A rounded, filled panel with an optional hairline border.
+pub fn card_new(r: Rect, inside: u64, edge: u64, radius: f64, line: f64) -> u64 needs { AppKit } {
+    let v = view_new(c"MuiCard", r)
+    set_prop(v, c"muiFill", inside)
+    set_prop(v, c"muiEdge", edge)
+    set_real(v, c"muiRadius", radius)
+    set_real(v, c"muiLine", line)
+    v
+}
+@c_fn("mui_card_draw")
+pub fn mui_card_draw(this: u64, cmd: u64, dx: f64, dy: f64, dw: f64, dh: f64) {
+    provide { AppKit } {
+        let radius = real(this, c"muiRadius")
+        let p = round_rect(bounds(this).inset(0.5, 0.5), radius)
+        fill_with(prop(this, c"muiFill"))
+        fill(p)
+        let edge = prop(this, c"muiEdge")
+        if edge != 0 {
+            stroke_with(edge)
+            width(p, real(this, c"muiLine"))
+            stroke(p)
+        }
+    }
+}
+
+/// Floating obsidian surface with shadow (tool dock, floating controls, live recorder bar).
+pub fn floating_card(r: Rect, dark_by: f64) -> u64 needs { AppKit } {
+    let v = card_new(r, col_float(), white(1.0, 0.16), 13.0, 1.0)
+    call1(v, c"setWantsLayer:", 1)
+    call1(v, c"setShadow:", shadow_new(dark_by, 0.0, 0.0))
+    v
+}
+
+/// Standard settings / section card panel.
+pub fn panel_card(host: u64, r: Rect) -> u64 needs { AppKit } {
+    let v = card_new(r, col_panel(), col_line(), 11.0, 0.85)
+    add(host, v)
+    v
+}
+
+/// Hairline horizontal divider inside a card.
+pub fn divide(card: u64, y: f64) needs { AppKit } {
+    let _ = block_view(card, rect(16.0, y, bounds(card).w - 32.0, 1.0), col_divide())
+}
+
+// ---- Labels & Buttons ----
+
+pub fn label(parent: u64, text: u64, r: Rect, face: u64, color: u64) -> u64 needs { AppKit } {
+    let l = msg1(cls(c"NSTextField"), c"labelWithString:", text)
+    call1(l, c"setFont:", face)
+    if color != 0 { call1(l, c"setTextColor:", color) }
+    call_rect(l, c"setFrame:", r)
+    add(parent, l)
+    l
+}
+pub fn title_label(host: u64, text: std.ffi.CStr, x: f64, y: f64, w: f64) -> u64 needs { AppKit } {
+    label(host, lit(text), rect(x, y, w, 26.0), font(20.0, SEMIBOLD), col_text())
+}
+pub fn heading_label(host: u64, text: std.ffi.CStr, x: f64, y: f64, w: f64) -> u64 needs { AppKit } {
+    label(host, lit(text), rect(x, y, w, 16.0), font(12.0, MEDIUM), col_muted())
+}
+pub fn row_label(card: u64, text: std.ffi.CStr, x: f64, y: f64, w: f64, h: f64) -> u64 needs { AppKit } {
+    label(card, lit(text), rect(x, y, w, h), font(12.5, REGULAR), col_text())
+}
+pub fn note_label(card: u64, text: std.ffi.CStr, r: Rect, size: f64) -> u64 needs { AppKit } {
+    label(card, lit(text), r, font(size, REGULAR), col_muted())
+}
+pub fn align(l: u64, how: u64) needs { AppKit } { call1(l, c"setAlignment:", how) }
+pub fn set_text(field: u64, text: str) needs { AppKit } { call1(field, c"setStringValue:", ns(text)) }
+pub fn aim(control: u64, target: u64, action: std.ffi.CStr) needs { AppKit } {
+    call1(control, c"setTarget:", target)
+    call1(control, c"setAction:", sel(action))
+}
+pub fn push_button(parent: u64, title: std.ffi.CStr, r: Rect, target: u64, action: std.ffi.CStr) -> u64 needs { AppKit } {
+    let b = msg3(cls(c"NSButton"), c"buttonWithTitle:target:action:", lit(title), target, sel(action))
+    call1(b, c"setBezelStyle:", 1)
+    call_rect(b, c"setFrame:", r)
+    add(parent, b)
+    b
+}
+pub fn hit_area(parent: u64, r: Rect, target: u64, action: std.ffi.CStr) -> u64 needs { AppKit } {
+    let b = view_new(c"NSButton", r)
+    call1(b, c"setBordered:", 0)
+    call1(b, c"setTitle:", lit(c""))
+    aim(b, target, action)
+    add(parent, b)
+    b
+}
+pub fn icon_button(
+    target: u64, parent: u64, sym: std.ffi.CStr, tip: std.ffi.CStr, action: std.ffi.CStr, r: Rect,
+) -> u64 needs { AppKit } {
+    let b = view_new(c"NSButton", r)
+    call1(b, c"setBordered:", 0)
+    call1(b, c"setButtonType:", 5)
+    call1(b, c"setImage:", icon(sym, 14.0, MEDIUM))
+    call1(b, c"setContentTintColor:", white(0.78, 1.0))
+    call1(b, c"setToolTip:", lit(tip))
+    aim(b, target, action)
+    round_layer(b, 7.0)
+    add(parent, b)
+    b
+}
+pub fn action_button(
+    target: u64, parent: u64, title: std.ffi.CStr, sym: std.ffi.CStr, primary: bool, action: std.ffi.CStr, r: Rect,
+) -> u64 needs { AppKit } {
+    let b = view_new(c"NSButton", r)
+    call1(b, c"setBordered:", 0)
+    call1(b, c"setTitle:", lit(title))
+    call1(b, c"setImage:", icon(sym, 12.5, SEMIBOLD))
+    call1(b, c"setImagePosition:", 7)
+    call1(b, c"setImageHugsTitle:", 1)
+    call1(b, c"setFont:", font(12.5, MEDIUM))
+    call1(b, c"setContentTintColor:", if primary { plain_white() } else { white(0.88, 1.0) })
+    aim(b, target, action)
+    round_layer(b, 7.0)
+    backdrop(b, if primary { col_primary() } else { white(1.0, 0.07) })
+    border(b, 0.75, white(1.0, if primary { 0.22 } else { 0.12 }))
+    add(parent, b)
+    b
+}
+pub fn symbol_view(parent: u64, r: Rect, name: std.ffi.CStr, size: f64, weight: f64, tint: u64) needs { AppKit } {
+    let v = view_new(c"NSImageView", r)
+    call1(v, c"setImage:", icon(name, size, weight))
+    call1(v, c"setContentTintColor:", tint)
+    add(parent, v)
+}
+pub fn keycap(parent: u64, text: std.ffi.CStr, x: f64, y: f64) -> u64 needs { AppKit } { keycap_of(parent, lit(text), x, y) }
+pub fn keycap_of(parent: u64, t: u64, x: f64, y: f64) -> u64 needs { AppKit } {
+    let w = std.f64.max(22.0, std.f64.ceil(measure(t, attrs(font(11.0, MEDIUM), white(0.86, 1.0))).x) + 12.0)
+    let v = view_new(c"NSView", rect(x, y, w, 21.0))
+    backdrop(v, white(1.0, 0.08))
+    round_layer(v, 5.0)
+    border(v, 0.75, white(1.0, 0.12))
+    align(label(v, t, rect(0.0, 3.0, w, 15.0), font(11.0, MEDIUM), white(0.88, 1.0)), 1)
+    add(parent, v)
+    v
+}
+
+// ---- Drawn Obsidian Control Primitives ----
+
+pub fn draw_sidebar_tab(b: Rect, sym: std.ffi.CStr, text: u64, on: bool) needs { AppKit } {
+    if on { pill(b.inset(0.5, 0.5), 8.0, col_raised(), white(1.0, 0.08), 0.75) }
+    let color = if on { col_text() } else { col_muted() }
+    draw_symbol(sym, 13.5, if on { SEMIBOLD } else { REGULAR }, color, 12.0, b.h)
+    draw_centered(text, 36.0, b.h, attrs(font(13.0, if on { MEDIUM } else { REGULAR }), color))
+}
+pub fn draw_folder_button(b: Rect, text: u64) needs { AppKit } {
+    pill(b.inset(0.5, 0.5), 7.0, col_raised(), col_line(), 0.85)
+    draw_symbol(c"folder", 12.5, MEDIUM, col_muted(), 10.0, b.h)
+    let at = rect(30.0, std.f64.floor((b.h - 16.0) * 0.5) + 0.5, b.w - 52.0, 16.0)
+    draw_text_in(text, at, attrs_para(font(12.0, MEDIUM), col_text(), 4, 5))
+    draw_symbol(c"chevron.down", 9.5, SEMIBOLD, col_muted(), 9.0 - b.w, b.h)
+}
+pub fn draw_checkbox(b: Rect, text: u64, on: bool) needs { AppKit } {
+    let r = rect(16.0, std.f64.floor((b.h - 16.0) * 0.5), 16.0, 16.0)
+    if on {
+        fill_round(r, 4.5, col_text())
+        let p = path()
+        width(p, 1.85)
+        round_caps(p)
+        round_joins(p)
+        elbow(p, pt(r.x + 3.8, r.y + 8.0), pt(r.x + 6.8, r.y + 4.8), pt(r.x + 12.2, r.y + 11.4))
+        stroke_with(col_sidebar())
+        stroke(p)
+    } else {
+        pill(r, 4.5, white(1.0, 0.06), white(1.0, 0.20), 1.0)
+    }
+    draw_centered(text, 42.0, b.h, attrs(font(12.5, REGULAR), col_text()))
+}
+pub fn draw_segment(b: Rect, names: u64, chosen: u64) needs { AppKit } {
+    pill(b.inset(0.5, 0.5), 7.0, rgb(0.075, 0.075, 0.088, 1.0), col_line(), 0.75)
+    let pad = 2.5
+    let n = count(names)
+    if n == 0 { return }
+    let w = (b.w - pad * 2.0) / n.to_f64()
+    let h = b.h - pad * 2.0
+    for i in 0..n {
+        let r = rect(pad + i.to_f64() * w, pad, w, h)
+        let on = i == chosen
+        if on { pill(r, 5.0, rgb(0.22, 0.22, 0.25, 1.0), white(1.0, 0.12), 0.6) }
+        let style = attrs_para(
+            font(11.5, if on { MEDIUM } else { REGULAR }), if on { col_text() } else { col_muted() }, 1, 0,
+        )
+        draw_text_in(at(names, i), rect(r.x, r.y + std.f64.floor((h - 15.0) * 0.5), w, 16.0), style)
+    }
+}
+pub fn draw_switch(on: bool) needs { AppKit } {
+    fill_round(rect(0.0, 2.0, 36.0, 20.0), 10.0, if on { col_red(1.0) } else { white(1.0, 0.16) })
+    fill_oval(rect(if on { 18.0 } else { 2.0 }, 4.0, 16.0, 16.0), plain_white())
+}
+
+// ---- Windows & Screens ----
+
+pub fn dark() -> u64 needs { AppKit } {
+    msg1(cls(c"NSAppearance"), c"appearanceNamed:", constant(c"NSAppearanceNameDarkAqua"))
+}
+pub fn main_screen() -> u64 needs { AppKit } { msg(cls(c"NSScreen"), c"mainScreen") }
+pub fn screens() -> u64 needs { AppKit } { msg(cls(c"NSScreen"), c"screens") }
+pub fn work_area() -> Rect needs { AppKit } {
+    let s = main_screen()
+    if s == 0 { rect(0.0, 0.0, 1440.0, 900.0) } else { rect_of(s, c"visibleFrame") }
+}
+pub fn screen_scale() -> f64 needs { AppKit } {
+    let s = main_screen()
+    if s == 0 { 2.0 } else { num(s, c"backingScaleFactor") }
+}
+pub fn window_new(class: std.ffi.CStr, r: Rect, style: u64) -> u64 needs { AppKit } {
+    let w = AppKit.r1m3(alloc(class), sel(c"initWithContentRect:styleMask:backing:defer:"), r, style, 2, 0)
+    call1(w, c"setReleasedWhenClosed:", 0)
+    AppKit.autorelease(w)
+}
+pub fn chrome_window_new(r: Rect, title: std.ffi.CStr, resizable: bool, bg: u64) -> u64 needs { AppKit } {
+    let style: u64 = if resizable { 32783 } else { 32771 }
+    let win = window_new(c"NSWindow", r, style)
+    call1(win, c"setTitle:", lit(title))
+    call1(win, c"setTitleVisibility:", 1)
+    call1(win, c"setTitlebarAppearsTransparent:", 1)
+    call1(win, c"setAppearance:", dark())
+    call1(win, c"setBackgroundColor:", bg)
+    win
+}
+pub fn float_window(w: u64, level: u64) needs { AppKit } {
+    call1(w, c"setLevel:", level)
+    call1(w, c"setOpaque:", 0)
+    call1(w, c"setBackgroundColor:", clear())
+    call1(w, c"setHasShadow:", 1)
+}
+pub fn bring_forward(w: u64) needs { AppKit } {
+    call1(app(), c"activateIgnoringOtherApps:", 1)
+    call1(w, c"makeKeyAndOrderFront:", 0)
+}
+pub fn pump(seconds: f64) needs { AppKit } {
+    let until = AppKit.d1(cls(c"NSDate"), sel(c"dateWithTimeIntervalSinceNow:"), seconds)
+    call1(msg(cls(c"NSRunLoop"), c"currentRunLoop"), c"runUntilDate:", until)
+}
+
+/// Renders an NSWindow's view hierarchy directly into the current graphics context.
+pub fn draw_window_to_context(win: u64, r: Rect, radius: f64, scale: f64, shaded: bool) needs { AppKit } {
+    let inside = msg(win, c"contentView")
+    let whole = msg(inside, c"superview")
+    let v = if whole != 0 { whole } else { inside }
+    let b = if v == 0 { Rect {} } else { bounds(v) }
+    if b.w <= 0.0 || b.h <= 0.0 { return }
+    call(v, c"layoutSubtreeIfNeeded")
+    call(v, c"displayIfNeeded")
+    let rep = bitmap(px(b.w, scale), px(b.h, scale), pt(b.w, b.h))
+    let _ = AppKit.r1m1(v, sel(c"cacheDisplayInRect:toBitmapImageRep:"), b, rep)
+    if shaded {
+        save_state()
+        shadow(0.52, 32.0, -12.0)
+        fill_round(r, radius, white(0.12, 1.0))
+        restore_state()
+    }
+    save_state()
+    clip_to(round_rect(r, radius))
+    call_rect(rep, c"drawInRect:", r)
+    restore_state()
+    stroke_with(white(1.0, 0.14))
+    let hair = round_rect(r.inset(0.5, 0.5), radius)
+    width(hair, 1.0)
+    stroke(hair)
+}
+
+// ---- Hotkeys & Shortcuts ----
+
+@derive(std.Json, Copy, Eq)
+pub struct HotkeyBinding {
+    pub key_code: i32 = -1
+    pub modifiers: u32 = 0
+}
+
+priv const KEY_NAMES: str = "A S D F H G Z X C V # B Q W E R Y T 1 2 3 4 6 5 = 9 7 - 8 0 ] O U [ I P ↩ L J ' K ; \\ , / N M . ⇥ Space ` ⌫"
+
+pub fn key_name(code: i32) -> str {
+    let named = match code {
+        122 => "F1"
+        120 => "F2"
+        99 => "F3"
+        118 => "F4"
+        96 => "F5"
+        97 => "F6"
+        98 => "F7"
+        100 => "F8"
+        101 => "F9"
+        109 => "F10"
+        103 => "F11"
+        111 => "F12"
+        123 => "←"
+        124 => "→"
+        125 => "↓"
+        126 => "↑"
+        _ => ""
+    }
+    if !named.is_empty() { return named }
+    let names = KEY_NAMES.split(" ")
+    if code >= 0 && code.to_u64() < names.len() && code != 10 { return names[code.to_u64()].clone() }
+    "#$code"
+}
+
+pub fn shortcut_caps(k: HotkeyBinding) -> Vec<str> {
+    let out: Vec<str> = []
+    if k.key_code < 0 { return out }
+    if k.modifiers & 4096 != 0 { out.push("⌃") }
+    if k.modifiers & 2048 != 0 { out.push("⌥") }
+    if k.modifiers & 512 != 0 { out.push("⇧") }
+    if k.modifiers & 256 != 0 { out.push("⌘") }
+    out.push(key_name(k.key_code))
+    out
+}
+
+pub fn shortcut_text(k: HotkeyBinding) -> str {
+    let out = ""
+    for cap in shortcut_caps(k) { out.push(cap) }
+    out
+}
+
+pub fn draw_shortcut_caps(b: Rect, k: HotkeyBinding, recording: bool) needs { AppKit } {
+    let line = std.f64.floor((b.h - 15.0) * 0.5)
+    if recording {
+        pill(b.inset(0.5, 0.5), 6.0, col_red(0.18), col_red(1.0), 1.25)
+        draw_text_in(lit(c"Press keys…"), rect(4.0, line, b.w - 8.0, 16.0), attrs_para(font(11.5, MEDIUM), plain_white(), 1, 0))
+        return
+    }
+    if k.key_code < 0 {
+        let r = rect(b.w - 74.0, 1.0, 73.0, b.h - 2.0)
+        pill(r, 6.0, white(1.0, 0.05), white(1.0, 0.10), 0.75)
+        draw_text_in(lit(c"Record"), rect(r.x, line, r.w, 16.0), attrs_para(font(11.5, REGULAR), col_muted(), 1, 0))
+        return
+    }
+    let caps = shortcut_caps(k)
+    let style = attrs(font(11.5, MEDIUM), col_text())
+    let h = 22.0
+    let y = std.f64.floor((b.h - h) * 0.5)
+    let x = b.w
+    for i in 0..caps.len() {
+        let cap = ns(caps[caps.len() - 1 - i])
+        let s = measure(cap, style)
+        let w = std.f64.max(22.0, std.f64.ceil(s.x) + 10.0)
+        x -= w
+        pill(rect(x, y, w, h).inset(0.5, 0.5), 5.0, white(1.0, 0.08), white(1.0, 0.14), 0.75)
+        draw_text(cap, x + std.f64.floor((w - s.x) * 0.5), y + std.f64.floor((h - s.y) * 0.5) + 0.5, style)
+        x -= 4.0
+    }
+}
+
+// ---- Menus & Launch at Login ----
+
+pub fn menu_new(title: std.ffi.CStr) -> u64 needs { AppKit } {
+    AppKit.autorelease(msg1(alloc(c"NSMenu"), c"initWithTitle:", lit(title)))
+}
+pub fn item_new(title: std.ffi.CStr, action: std.ffi.CStr, key: std.ffi.CStr) -> u64 needs { AppKit } {
+    AppKit.autorelease(msg3(alloc(c"NSMenuItem"), c"initWithTitle:action:keyEquivalent:", lit(title), sel(action), lit(key)))
+}
+pub fn menu_add(menu: u64, title: std.ffi.CStr, action: std.ffi.CStr, key: std.ffi.CStr) -> u64 needs { AppKit } {
+    let i = item_new(title, action, key)
+    call1(menu, c"addItem:", i)
+    i
+}
+pub fn separate(menu: u64) needs { AppKit } { call1(menu, c"addItem:", msg(cls(c"NSMenuItem"), c"separatorItem")) }
+
+pub fn menu_row(
+    menu: u64, target: u64, title: std.ffi.CStr, sym: std.ffi.CStr, action: std.ffi.CStr, key: HotkeyBinding,
+) -> u64 needs { AppKit } {
+    let i = menu_add(menu, title, action, c"")
+    call1(i, c"setTarget:", target)
+    call1(i, c"setImage:", symbol(sym, 13.0, REGULAR))
+    let keys = shortcut_text(key)
+    if keys.is_empty() { return i }
+    let para = new(c"NSMutableParagraphStyle")
+    let tab = AppKit.autorelease(AppKit.m1d1m1(
+        alloc(c"NSTextTab"), sel(c"initWithTextAlignment:location:options:"), 2, 225.0, msg(cls(c"NSDictionary"), c"dictionary"),
+    ))
+    call1(para, c"setTabStops:", array([tab]))
+    let style = dict()
+    put(style, lit(c"NSFont"), AppKit.d1(cls(c"NSFont"), sel(c"menuFontOfSize:"), 13.0))
+    put(style, lit(c"NSParagraphStyle"), para)
+    let start = msg(lit(title), c"length") + 1
+    let row = AppKit.autorelease(msg2(
+        alloc(c"NSMutableAttributedString"), c"initWithString:attributes:", ns("${text_of(lit(title))}\t$keys"), style,
+    ))
+    let grey = attrs(font(12.0, REGULAR), msg(cls(c"NSColor"), c"tertiaryLabelColor"))
+    call3(row, c"addAttributes:range:", grey, start, msg(ns(keys), c"length"))
+    call1(i, c"setAttributedTitle:", row)
+    i
+}
+
+pub fn plain_row(menu: u64, target: u64, title: std.ffi.CStr, sym: std.ffi.CStr, action: std.ffi.CStr, key: std.ffi.CStr) needs { AppKit } {
+    let i = menu_add(menu, title, action, key)
+    call1(i, c"setTarget:", target)
+    let n = lit(sym)
+    call1(i, c"setImage:", msg2(cls(c"NSImage"), c"imageWithSystemSymbolName:accessibilityDescription:", n, n))
+}
+
+pub fn launch_at_login_plist(label_id: str, on: bool) needs { AppKit } {
+    let dir = std.path.join(home(), "Library/LaunchAgents")
+    let file = std.path.join(dir, "$label_id.plist")
+    if !on {
+        remove_file(file)
+        return
+    }
+    make_dirs(dir)
+    let exe = msg(msg(cls(c"NSBundle"), c"mainBundle"), c"executablePath")
+    if msg(exe, c"length") == 0 { return }
+    let d = dict()
+    put(d, lit(c"Label"), ns(label_id))
+    put(d, lit(c"ProgramArguments"), array([exe]))
+    put(d, lit(c"RunAtLoad"), yes())
+    put(d, lit(c"KeepAlive"), msg1(cls(c"NSNumber"), c"numberWithBool:", 0))
+    call2(d, c"writeToFile:atomically:", ns(file), 1)
+}
+
+// ---- Animated Menu-Bar Notification Pill ----
+
+priv const PILL_FACE: f64 = 11.5
+
+pub fn status_color(text: str) -> u64 needs { AppKit } {
+    let low = std.text.lower(text)
+    if low.contains("cop") || low.contains("sav") || low.contains("enhanc") || low.contains("ready") || low.contains("done") {
+        col_green()
+    } else {
+        rgb(1.0, 0.34, 0.30, 1.0)
+    }
+}
+pub fn status_style() -> u64 needs { AppKit } { attrs(font(PILL_FACE, MEDIUM), white(0.95, 1.0)) }
+
+pub fn set_status_item(item: u64) needs { AppKit } { set_global(c"muiStatusItem", item) }
+pub fn status_item() -> u64 needs { AppKit } { global(c"muiStatusItem") }
+
+pub fn notify(text: str) needs { AppKit } { on_main(AppKit.pill_show_cb().raw(), ns(text)) }
+
+priv fn pill_anchor(screen: Rect) -> Pt needs { AppKit } {
+    let window = msg(msg(status_item(), c"button"), c"window")
+    let at = if window == 0 { Rect {} } else { rect_of(window, c"frame") }
+    if at.w > 0.0 { pt(at.mid_x(), at.y) } else { pt(screen.max_x() - 180.0, screen.max_y() - 26.0) }
+}
+priv fn slide_panel(panel: u64, to: Rect, alpha: f64, seconds: f64, curve: std.ffi.CStr) needs { AppKit } {
+    let ctx = msg(cls(c"NSAnimationContext"), c"currentContext")
+    call_num(ctx, c"setDuration:", seconds)
+    call1(ctx, c"setTimingFunction:", msg1(cls(c"CAMediaTimingFunction"), c"functionWithName:", constant(curve)))
+    let a = msg(panel, c"animator")
+    call_num(a, c"setAlphaValue:", alpha)
+    let _ = AppKit.r1m1(a, sel(c"setFrame:display:"), to, 1)
+}
+
+@c_fn("mui_pill_draw")
+pub fn mui_pill_draw(this: u64, cmd: u64, dx: f64, dy: f64, dw: f64, dh: f64) {
+    provide { AppKit } {
+        let b = bounds(this)
+        let h = b.h - 5.0
+        pill(rect(0.5, 0.5, b.w - 1.0, h - 1.0), h * 0.5, rgb(0.115, 0.115, 0.132, 0.96), white(1.0, 0.16), 0.85)
+        let text = prop(this, c"muiText")
+        fill_oval(rect(11.0, std.f64.floor((h - 7.0) * 0.5), 7.0, 7.0), status_color(text_of(text)))
+        let style = status_style()
+        draw_text(text, 23.0, std.f64.floor((h - measure(text, style).y) * 0.5) + 0.5, style)
+    }
+}
+@c_fn("mui_pill_show")
+pub fn mui_pill_show(b: u64) {
+    provide { AppKit } {
+        call(global(c"muiPillTimer"), c"invalidate")
+        hide(global(c"muiPill"))
+
+        let text = captured(b)
+        let w = std.f64.ceil(measure(text, status_style()).x) + 36.0
+        let h = 30.0
+        let s = if main_screen() != 0 { main_screen() } else { first(screens()) }
+        let frame = if s == 0 { rect(0.0, 0.0, 1440.0, 900.0) } else { rect_of(s, c"frame") }
+        let anchor = pill_anchor(frame)
+        let left = std.f64.min(frame.max_x() - w - 8.0, anchor.x - w * 0.5)
+        let x = std.f64.floor(std.f64.max(frame.x + 8.0, left))
+        let start = rect(x, anchor.y - h + 4.0, w, h)
+
+        let p = window_new(c"NSPanel", start, 128)
+        float_window(p, 31)
+        call1(p, c"setIgnoresMouseEvents:", 1)
+        call1(p, c"setCollectionBehavior:", 9)
+        let v = view_new(c"MuiPill", rect(0.0, 0.0, w, h))
+        set_prop(v, c"muiText", text)
+        call1(p, c"setContentView:", v)
+        call_num(p, c"setAlphaValue:", 0.0)
+        call(p, c"orderFrontRegardless")
+        set_global(c"muiPill", p)
+
+        let motion = cls(c"NSAnimationContext")
+        call(motion, c"beginGrouping")
+        slide_panel(p, start.offset(0.0, -8.0), 1.0, 0.16, c"kCAMediaTimingFunctionEaseOut")
+        call(motion, c"endGrouping")
+        set_global(c"muiPillTimer", AppKit.d1m2(
+            cls(c"NSTimer"), sel(c"scheduledTimerWithTimeInterval:repeats:block:"), 1.45, 0, block(AppKit.pill_fade_cb().raw(), p),
+        ))
+    }
+}
+@c_fn("mui_pill_fade")
+pub fn mui_pill_fade(b: u64, timer: u64) {
+    provide { AppKit } {
+        let p = captured(b)
+        if global(c"muiPill") != p { return }
+        let motion = cls(c"NSAnimationContext")
+        call(motion, c"beginGrouping")
+        call1(msg(motion, c"currentContext"), c"setCompletionHandler:", block(AppKit.pill_gone_cb().raw(), p))
+        slide_panel(p, rect_of(p, c"frame").offset(0.0, 8.0), 0.0, 0.22, c"kCAMediaTimingFunctionEaseIn")
+        call(motion, c"endGrouping")
+    }
+}
+@c_fn("mui_pill_gone")
+pub fn mui_pill_gone(b: u64) {
+    provide { AppKit } {
+        let p = captured(b)
+        hide(p)
+        if global(c"muiPill") == p { set_global(c"muiPill", 0) }
+    }
+}
+
+/// Registers shared `macui` ObjC view classes (`MuiCard`, `MuiPill`, `MuiKeyPanel`). Safe to call twice.
+pub fn install_classes() needs { AppKit } {
+    let c = class_begin(c"MuiCard", c"NSView")
+    if c != 0 {
+        method(c, c"drawRect:", DRAW, AppKit.card_draw_cb().raw())
+        AppKit.register_class(c)
+    }
+    let p = class_begin(c"MuiPill", c"NSView")
+    if p != 0 {
+        method(p, c"drawRect:", DRAW, AppKit.pill_draw_cb().raw())
+        AppKit.register_class(p)
+    }
+    let k = class_begin(c"MuiKeyPanel", c"NSPanel")
+    if k != 0 {
+        method(k, c"canBecomeKeyWindow", BOOL, AppKit.yes_cb().raw())
+        AppKit.register_class(k)
+    }
+}

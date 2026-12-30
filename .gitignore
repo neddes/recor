@@ -1,0 +1,6 @@
+build/
+.blood/
+.DS_Store
+*.stage
+*.publish.lock
+.signing-identity

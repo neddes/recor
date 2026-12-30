@@ -1,0 +1,25 @@
+namespace macui
+
+test "geometry and rect helpers" {
+    let r = rect(10.0, 20.0, 100.0, 50.0)
+    assert(r.mid_x() == 60.0)
+    assert(r.mid_y() == 45.0)
+    assert(r.has(pt(15.0, 25.0)))
+    assert(!r.has(pt(5.0, 25.0)))
+    let ins = r.inset(5.0, 5.0)
+    assert(ins.w == 90.0 && ins.h == 40.0)
+}
+
+test "hotkey formatting" {
+    let k = HotkeyBinding { key_code: 18, modifiers: 768 }
+    assert(shortcut_text(k) == "⇧⌘1")
+    let none = HotkeyBinding {}
+    assert(shortcut_text(none).is_empty())
+}
+
+test "hex color parsing" {
+    let c = parse_hex("#FF564C", ACCENT)
+    assert(channel(c.r) == 255)
+    assert(channel(c.g) == 86)
+    assert(channel(c.b) == 76)
+}

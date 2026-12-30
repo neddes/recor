@@ -1,0 +1,101 @@
+namespace tinyasr
+
+// Several languages at once. People switch between languages in one call, and so do the two sides of it, so
+// the language is decided per sentence. TinyLID alone gets short sentences wrong; a model that writes a
+// language it doesn't know is visibly unsure of its words. So a sentence is first decoded in the language of
+// the one before it, and unless that is confident and TinyLID agrees, in the others too. The most confident
+// text wins.
+
+pub struct Tongue {
+    pub code: str
+    pub pack: u64
+    pub lang: u64
+}
+
+pub struct Recognizer {
+    pub packs: Vec<Model>
+    pub tongues: Vec<Tongue>
+    pack_ids: Vec<str>
+    lid: Option<LidModel>
+}
+
+/// `lid` is only used with more than one language.
+pub fn Recognizer.new(move lid: Option<LidModel>) -> Recognizer {
+    Recognizer { packs: [], tongues: [], pack_ids: [], lid: move lid }
+}
+
+pub fn Recognizer.has_pack(r: Recognizer, id: str) -> bool { r.pack_ids.contains(id) }
+
+pub fn Recognizer.add_pack(mut r: Recognizer, id: str, move m: Model) {
+    r.packs.push(move m)
+    r.pack_ids.push(id.clone())
+}
+
+/// Adds a language spoken by a pack that was added before.
+pub fn Recognizer.add_language(mut r: Recognizer, code: str, pack_id: str) fails { ModelError } {
+    for i in 0u64..r.packs.len() {
+        if r.pack_ids[i] != pack_id { continue }
+        if r.packs[i].find_lang(code) is .Some(lang) {
+            r.tongues.push(Tongue { code: code.clone(), pack: i, lang })
+            return
+        }
+    }
+    fail ModelError { msg: "language '$code' not supported by model '$pack_id'" }
+}
+
+pub fn Recognizer.index_of(r: Recognizer, code: str) -> Option<u64> {
+    for i in 0u64..r.tongues.len() { if r.tongues[i].code == code { return .Some(i) } }
+    .None
+}
+
+/// TinyLID's probability for each of the recognizer's languages; empty when there is nothing to choose.
+pub fn Recognizer.language_odds(r: Recognizer, x: [f32]) -> Vec<f32> needs { Blas } {
+    if r.tongues.len() < 2 { return [] }
+    let .Some(lid) = r.lid else { return [] }
+    let codes: Vec<str> = []
+    for t in r.tongues { codes.push(t.code.clone()) }
+    lid.odds(x, codes.view_of())
+}
+
+pub fn largest(v: [f32]) -> u64 {
+    let best: u64 = 0
+    for i in 0u64..v.len() { if v[i] > v[best] { best = i } }
+    best
+}
+
+/// Mean log probability of the words. Having written nothing is the worst answer to speech.
+pub fn confidence(toks: [Token]) -> f32 {
+    if toks.is_empty() { return -2.0f32 }
+    let sum = 0.0f32
+    for t in toks { sum += t.logp }
+    sum / toks.len().to_f32()
+}
+
+pub const SURE: f32 = -0.15f32
+priv const ODDS_WEIGHT: f32 = 0.05f32
+priv const STAY: f32 = 0.03f32
+
+/// One language's reading of a sentence.
+@derive(Copy)
+pub struct Reading {
+    pub tongue: u64
+    pub confidence: f32
+    pub odds: f32
+}
+
+/// The index of the best reading. The language spoken so far gets a small head start, so a "yes" or "OK"
+/// doesn't change it.
+pub fn best_reading(all: [Reading], current: u64) -> u64 {
+    let best: u64 = 0
+    let top = -1000.0f32
+    for i in 0u64..all.len() {
+        let c = all[i]
+        let score = c.confidence + ODDS_WEIGHT * std.f32.ln(std.f32.max(c.odds, 0.001f32))
+        if c.tongue == current { score += STAY }
+        if score > top {
+            top = score
+            best = i
+        }
+    }
+    best
+}

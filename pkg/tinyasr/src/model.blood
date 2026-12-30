@@ -1,0 +1,912 @@
+namespace tinyasr
+
+// Unified TinyASR Model: Zipformer2 + Zapformer encoders, stateless/conv2/LSTM decoder,
+// Joiner (RNN-T & TDT), End-of-Turn (EOU) head, greedy & beam search, and word assembly.
+
+pub const SAMPLE_RATE: u64 = 16000
+pub const DEFAULT_BEAM: u64 = 4
+priv const TDT_MAX_SYM: u64 = 5
+priv const MAX_SYMBOLS: u64 = 3
+priv const EOU_TOKEN: u32 = 12
+priv const HEAD_K: u64 = 50
+
+@derive(Copy, Eq)
+pub struct Token {
+    pub id: u32
+    pub frame: u32
+    pub logp: f32
+}
+
+@derive(std.Json)
+pub struct Word {
+    pub text: str = ""
+    pub start: f32 = 0.0f32
+    pub end: f32 = 0.0f32
+    pub join: bool = false
+}
+
+pub struct LangInfo {
+    pub code: str
+    pub full_stop: str
+    pub own: str
+    pub ends: str
+    pub trim: str
+}
+
+priv struct DecConv2 {
+    pub k2: u64
+    pub dw_w: Vec<f32>
+    pub dw_b: Vec<f32>
+    pub lin_in: Linear
+    pub lin_out: Linear
+    pub gate: f32
+}
+
+priv struct DecLstm {
+    pub ih: Linear
+    pub hh: Linear
+    pub proj: Linear
+    pub gate: f32
+    pub hidden: u64
+}
+
+priv struct LangJoinerOut {
+    pub lin: Linear
+    pub ids: Vec<u32>
+}
+
+priv struct Joiner {
+    pub enc: Linear
+    pub dec: Linear
+    pub out: Vec<LangJoinerOut>
+}
+
+priv struct EouHead {
+    pub e: Linear
+    pub pos: Vec<f32>
+    pub att: Linear
+    pub d: Linear
+    pub out0: Linear
+    pub out2: Linear
+}
+
+pub struct Model {
+    zip: Option<ZipEncoder>
+    zap: Option<ZapEncoder>
+    lang_vec: Vec<Vec<f32>>
+    lang_dec: Vec<Vec<f32>>
+    dec_emb: Emb
+    dec_conv: Vec<f32>
+    dec_conv2: Option<DecConv2>
+    dec_dim: u64
+    context: u64
+    joiner: Joiner
+    lstm: Option<DecLstm>
+    dur: Option<Linear>
+    head: Option<EouHead>
+    pub left_context: u64
+    pub chunk: u64
+    pub pieces: Vec<str>
+    pub langs: Vec<LangInfo>
+    pub vad_on: f32
+    pub vad_off: f32
+    pub enc_dim: u64
+    pub d0: u64
+}
+
+priv fn load_langs(w: Tensors, n: u64) -> Vec<LangInfo> fails { ModelError } {
+    let out: Vec<LangInfo> = []
+    if w.text.len() == 0 {
+        let codes: Vec<str> = if n == 3 { ["en", "ru", "uk"] } else if n == 4 { ["en", "es", "it", "pt"] } else {
+            fail ModelError { msg: "unknown legacy language count" }
+        }
+        for c in codes {
+            let own = if c == "uk" { "ґҐ" } else { "" }
+            out.push(LangInfo { code: c.clone(), full_stop: ".", own, ends: "", trim: "" })
+        }
+        return out
+    }
+    for k in 0u64..n {
+        let code = w.text_opt("lang.$k") ?? ""
+        if code.is_empty() { fail ModelError { msg: "missing lang.$k" } }
+        let full_stop = w.text_opt("lang.$k.full_stop") ?? "."
+        let own = w.text_opt("lang.$k.own") ?? ""
+        let ends = w.text_opt("lang.$k.ends") ?? ""
+        let trim = w.text_opt("lang.$k.trim") ?? ""
+        out.push(LangInfo { code, full_stop, own, ends, trim })
+    }
+    out
+}
+
+priv fn str_has_char_in(a: str, b: str) -> bool {
+    if a.is_empty() || b.is_empty() { return false }
+    for x in a.chars() {
+        for y in b.chars() {
+            if x == y { return true }
+        }
+    }
+    false
+}
+
+priv fn piece_forbidden_for_lang(piece: str, langs: [LangInfo], k: u64) -> bool {
+    if piece.is_empty() { return false }
+    let mine = langs[k].own
+    for j in 0u64..langs.len() {
+        if j == k || langs[j].own.is_empty() { continue }
+        for c in langs[j].own.chars() {
+            let in_mine = for mc in mine.chars() { if mc == c { break true } } else { false }
+            if !in_mine {
+                for pc in piece.chars() { if pc == c { return true } }
+            }
+        }
+    }
+    false
+}
+
+priv fn load_eou_head(w: Tensors, enc_dim: u64, dec_dim: u64) -> Option<EouHead> fails { ModelError } {
+    if !w.has("eou_head.e.0.weight") { return .None }
+    let e = w.linear("eou_head.e.0", true, 0, enc_dim)?
+    let hd = e.out_dim()
+    let d = w.linear("eou_head.d.0", true, 0, dec_dim)?
+    let out0 = w.linear("eou_head.out.0", true, 0, 2 * hd + d.out_dim())?
+    let pos = w.vec_f32("eou_head.pos", HEAD_K * hd)?
+    let att = w.linear("eou_head.att", true, 1, hd)?
+    let out2 = w.linear("eou_head.out.2", true, 0, out0.out_dim())?
+    .Some(EouHead { e, pos, att, d, out0, out2 })
+}
+
+pub fn Model.from_bytes(move bytes: Vec<u8>) -> Model fails { ModelError } {
+    let w = Tensors.parse(move bytes)?
+    let left_context = w.cfg_u64("left_context", 0, 1024)?
+    let chunk = w.cfg_u64("chunk", 1, 512)?
+    let context = w.cfg_u64("context", 1, 16)?
+
+    let arch_txt = w.text_opt("arch") ?? ""
+    let is_zap = arch_txt == "zapformer" || (w.cfg_opt("arch") ?? 0) == 1
+    let zip: Option<ZipEncoder> = .None
+    let zap: Option<ZapEncoder> = .None
+    let d0: u64 = 0
+    let enc_dim: u64 = 0
+    if is_zap {
+        let z = ZapEncoder.load(w)?
+        d0 = z.d0
+        enc_dim = z.enc_dim
+        zap = .Some(z)
+    } else {
+        let z = ZipEncoder.load(w)?
+        d0 = z.d0
+        enc_dim = z.enc_dim
+        zip = .Some(z)
+    }
+
+    let n_langs = w.cfg_u64("n_langs", 1, 256)?
+    let langs = load_langs(w, n_langs)?
+    let le = w.vec_f32("lang_embed.weight", 0)?
+    if le.len() < n_langs * d0 { fail ModelError { msg: "the model's language embedding is too small" } }
+    let lang_vec: Vec<Vec<f32>> = []
+    for k in 0u64..n_langs {
+        let v = Vec.with_capacity<f32>(d0)
+        for c in 0u64..d0 { v.push(le[k * d0 + c]) }
+        lang_vec.push(move v)
+    }
+
+    let (dd, demb_raw) = w.read_tensor("decoder.embedding.weight")?
+    if dd.len() < 2 { fail ModelError { msg: "invalid decoder.embedding.weight dims" } }
+    let dec_dim: u64 = 1
+    for i in 1u64..dd.len() { dec_dim *= dd[i] }
+    if dec_dim == 0 || dec_dim % 4 != 0 || dd[0] == 0 { fail ModelError { msg: "invalid decoder.embedding.weight dims" } }
+    let dec_emb = match demb_raw {
+        .Int { bits, group, row, scales, raw } => {
+            if bits == 8 && row == dec_dim && group == dec_dim {
+                Emb.I8 { raw, scales, d: dec_dim }
+            } else {
+                let back = RawTensor.Int { bits, group, row, scales, raw }
+                Emb.F32 { data: back.to_f32(dd.view_of()), d: dec_dim }
+            }
+        }
+        .F32(v) => Emb.F32 { data: v, d: dec_dim }
+    }
+
+    let dec_conv2_k = if w.cfg_opt("dec_conv2_k").is_some() { w.cfg_u64("dec_conv2_k", 0, 16)? } else { 0u64 }
+    if dec_conv2_k > 1 && context < dec_conv2_k { fail ModelError { msg: "the model's decoder context is too short" } }
+    let k1 = if dec_conv2_k > 1 { context - (dec_conv2_k - 1) } else { context }
+    let dec_conv = w.vec_f32("decoder.conv.weight", dec_dim * 4 * k1)?
+
+    let dec_conv2: Option<DecConv2> = if dec_conv2_k > 1 {
+        let dw_w = w.vec_f32("decoder.conv2_dw.weight", dec_dim * dec_conv2_k)?
+        let dw_b = w.vec_f32("decoder.conv2_dw.bias", dec_dim)?
+        let lin_in = w.linear("decoder.conv2_in", true, dec_dim, dec_dim)?.unpacked()
+        let lin_out = w.linear("decoder.conv2_out", false, dec_dim, dec_dim / 2)?.unpacked()
+        let gate = w.scalar("decoder.conv2_gate.g")?
+        .Some(DecConv2 { k2: dec_conv2_k, dw_w, dw_b, lin_in, lin_out, gate })
+    } else {
+        .None
+    }
+
+    let lang_dec: Vec<Vec<f32>> = []
+    if w.has("lang_dec.weight") {
+        let ld = w.vec_f32("lang_dec.weight", 0)?
+        if ld.len() < n_langs * dec_dim { fail ModelError { msg: "the model's language decoder embedding is too small" } }
+        for k in 0u64..n_langs {
+            let v = Vec.with_capacity<f32>(dec_dim)
+            for c in 0u64..dec_dim { v.push(ld[k * dec_dim + c]) }
+            lang_dec.push(move v)
+        }
+    }
+
+    let shared = w.cfg_u64("shared", 0, 65536)?
+    let lang_size = w.cfg_u64("lang_size", 0, 65536)?
+    let j_enc = w.linear("joiner.encoder_proj", true, 0, enc_dim)?
+    let jdim = j_enc.out_dim()
+    let j_dec = w.linear("joiner.decoder_proj", true, jdim, dec_dim)?.unpacked()
+
+    let (jd, jdata) = w.read_tensor("joiner.output_linear.weight")?
+    let vocab = if jd.is_empty() { 0u64 } else { jd[0] }
+    let jcols: u64 = 1
+    for i in 1u64..jd.len() { jcols *= jd[i] }
+    if vocab == 0 || jcols != jdim || shared + lang_size == 0 || shared + n_langs * lang_size > vocab || vocab > dd[0] {
+        fail ModelError { msg: "the model's joiner doesn't fit its vocabulary" }
+    }
+    let jb = w.vec_f32("joiner.output_linear.bias", vocab)?
+    let first_all = (w.cfg_opt("first_block_all") ?? 1) != 0
+
+    // used for every frame of every hypothesis: unpacked once here instead of each time
+    let jfull = jdata.to_f32(jd.view_of())
+    let j_out: Vec<LangJoinerOut> = []
+    for k in 0u64..n_langs {
+        let first_end = if first_all || k == 0 { shared + lang_size } else { shared }
+        let ids: Vec<u32> = []
+        for idx in 0u64..first_end {
+            let p = if idx < w.pieces.len() { w.pieces[idx].clone() } else { "" }
+            if !piece_forbidden_for_lang(p, langs.view_of(), k) { ids.push(idx.to_u32()) }
+        }
+        if k != 0 {
+            for idx in (shared + k * lang_size)..(shared + (k + 1) * lang_size) {
+                let p = if idx < w.pieces.len() { w.pieces[idx].clone() } else { "" }
+                if !piece_forbidden_for_lang(p, langs.view_of(), k) { ids.push(idx.to_u32()) }
+            }
+        }
+        // the blank is every language's first output
+        if ids.is_empty() || ids[0] != 0 { fail ModelError { msg: "the model's blank symbol is missing" } }
+        let n_ids = ids.len()
+        let bias = Vec.with_capacity<f32>(n_ids)
+        for id in ids { bias.push(jb[id.to_u64()]) }
+
+        let sub = Vec.with_capacity<f32>(n_ids * jdim)
+        for id in ids {
+            let base = id.to_u64() * jdim
+            for c in 0u64..jdim { sub.push(jfull[base + c]) }
+        }
+        let lw = Weight.F32 { data: sub, n: n_ids, k: jdim }
+        j_out.push(LangJoinerOut { lin: Linear { w: lw, bias }, ids })
+    }
+
+    let dur: Option<Linear> = if w.has("joiner.duration_linear.weight") {
+        let d = w.linear("joiner.duration_linear", true, 0, jdim)?
+        if d.out_dim() < 2 { fail ModelError { msg: "the model's duration head is too small" } }
+        .Some(d.unpacked())
+    } else {
+        .None
+    }
+
+    let lstm: Option<DecLstm> = if w.has("decoder.lstm.weight_ih_l0") {
+        let b2 = w.vec_f32("decoder.lstm.bias_hh_l0", 0)?
+        let hidden = b2.len() / 4
+        if hidden == 0 || b2.len() % 4 != 0 { fail ModelError { msg: "the model's LSTM has an unexpected shape" } }
+        let b1 = w.vec_f32("decoder.lstm.bias_ih_l0", 4 * hidden)?
+        let ih = w.linear_named("decoder.lstm.weight_ih_l0", "", 4 * hidden, dec_dim)?
+        let bsum = Vec.with_capacity<f32>(4 * hidden)
+        for i in 0u64..(4 * hidden) { bsum.push(b1[i] + b2[i]) }
+        ih.bias = move bsum
+        let hh = w.linear_named("decoder.lstm.weight_hh_l0", "", 4 * hidden, hidden)?
+        let proj = w.linear_named("decoder.lstm_proj.weight", "", dec_dim, hidden)?
+        let gate = w.scalar("decoder.lstm_gate_m.g")?
+        .Some(DecLstm { ih: ih.unpacked(), hh: hh.unpacked(), proj: proj.unpacked(), gate, hidden })
+    } else {
+        .None
+    }
+
+    let head = load_eou_head(w, enc_dim, dec_dim)?
+    let vad_on = match w.text_opt("vad_on") {
+        .Some(s) => (std.num.parse_f64(s) catch { std.Malformed { .. } => 0.5 }).to_f32()
+        .None => 0.5f32
+    }
+    let vad_off = match w.text_opt("vad_off") {
+        .Some(s) => (std.num.parse_f64(s) catch { std.Malformed { .. } => 0.35 }).to_f32()
+        .None => 0.35f32
+    }
+
+    Model {
+        zip, zap, lang_vec, lang_dec, dec_emb, dec_conv, dec_conv2, dec_dim, context,
+        joiner: Joiner { enc: j_enc, dec: j_dec, out: j_out },
+        lstm, dur, head, left_context, chunk, pieces: w.pieces, langs,
+        vad_on, vad_off, enc_dim, d0,
+    }
+}
+
+pub fn Model.from_file(path: str) -> Model needs { std.sys.Fs } fails { ModelError } {
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail ModelError { msg: "cannot read model file '$path'" }
+    }
+    Model.from_bytes(move raw)?
+}
+
+pub fn Model.find_lang(m: Model, code: str) -> Option<u64> {
+    let q = std.text.lower(code.trim()).replace("_", "-")
+    for i in 0u64..m.langs.len() {
+        let c = std.text.lower(m.langs[i].code).replace("_", "-")
+        if c == q { return .Some(i) }
+    }
+    for i in 0u64..m.langs.len() {
+        let c = std.text.lower(m.langs[i].code).replace("_", "-")
+        let base = c.split("-")[0]
+        if base == q { return .Some(i) }
+    }
+    .None
+}
+
+// ---- Decoder & Joiner Execution ----
+
+pub struct Decoding {
+    pub ctx: Vec<u32>
+    pub out: Vec<f32>
+    pub h: Vec<f32>
+    pub c: Vec<f32>
+    pub lang: u64
+    pub skip: u64
+    pub run: u64
+}
+
+priv fn DecLstm.step(l: DecLstm, x: [f32], mut h: [f32], mut c: [f32]) needs { Blas } {
+    let hn = l.hidden
+    let gi = l.ih.apply(x, 1)
+    let gh = l.hh.apply(h, 1)
+    for j in 0u64..hn {
+        let ig = sigmoid(gi[j] + gh[j])
+        let fg = sigmoid(gi[hn + j] + gh[hn + j])
+        let gg = std.f32.tanh(gi[2 * hn + j] + gh[2 * hn + j])
+        let og = sigmoid(gi[3 * hn + j] + gh[3 * hn + j])
+        c[j] = fg * c[j] + ig * gg
+        h[j] = og * std.f32.tanh(c[j])
+    }
+}
+
+priv fn Model.decoder_y(m: Model, ctx: [u32]) -> Vec<f32> needs { Blas } {
+    let d = m.dec_dim
+    let c = m.context
+    let rows = Vec.filled<f32>(c * d, 0.0f32)
+    let start = ctx.len() - c
+    for idx in 0u64..c {
+        m.dec_emb.row_into(ctx[start + idx], mut rows.items.slice_mut(idx * d, (idx + 1) * d))
+    }
+    if m.dec_conv2 is .Some(c2) {
+        let k2 = c2.k2
+        let k1 = c + 1 - k2
+        let h1 = Vec.filled<f32>(k2 * d, 0.0f32)
+        for t in 0u64..k2 {
+            let h1_off = t * d
+            for o in 0u64..d {
+                let g = o / 4
+                let a = 0.0f32
+                for i in 0u64..4 {
+                    for k in 0u64..k1 {
+                        a += m.dec_conv[(o * 4 + i) * k1 + k] * rows[(t + k) * d + g * 4 + i]
+                    }
+                }
+                h1[h1_off + o] = if a > 0.0f32 { a } else { 0.0f32 }
+            }
+        }
+        let dw = Vec.filled<f32>(d, 0.0f32)
+        for o in 0u64..d {
+            let a = c2.dw_b[o]
+            for t in 0u64..k2 { a += c2.dw_w[o * k2 + t] * h1[t * d + o] }
+            dw[o] = a
+        }
+        let vg = c2.lin_in.apply(dw.view_of(), 1)
+        let half = d / 2
+        let mid = Vec.filled<f32>(half, 0.0f32)
+        for j in 0u64..half {
+            let gv = vg[half + j]
+            mid[j] = vg[j] * (gv * sigmoid(gv))
+        }
+        let res = c2.lin_out.apply(mid.view_of(), 1)
+        let y = Vec.with_capacity<f32>(d)
+        let last_off = (k2 - 1) * d
+        for o in 0u64..d { y.push(h1[last_off + o] + c2.gate * res[o]) }
+        return y
+    }
+
+    let y = Vec.filled<f32>(d, 0.0f32)
+    for o in 0u64..d {
+        let g = o / 4
+        let a = 0.0f32
+        for i in 0u64..4 {
+            for k in 0u64..c {
+                a += m.dec_conv[(o * 4 + i) * c + k] * rows[k * d + g * 4 + i]
+            }
+        }
+        y[o] = if a > 0.0f32 { a } else { 0.0f32 }
+    }
+    y
+}
+
+priv fn Model.decoder_out(m: Model, ctx: [u32], h: [f32], lang: u64) -> Vec<f32> needs { Blas } {
+    let y = m.decoder_y(ctx)
+    if m.lstm is .Some(l) {
+        let p = l.proj.apply(h, 1)
+        for i in 0u64..y.len() { y[i] += l.gate * p[i] }
+    }
+    if lang < m.lang_dec.len() {
+        add_inplace(mut y.items.slice_mut(0, y.len()), m.lang_dec[lang].view_of())
+    }
+    m.joiner.dec.apply(y.view_of(), 1)
+}
+
+pub fn Model.new_decoding(m: Model, lang: u64) -> Decoding needs { Blas } {
+    let ctx = Vec.filled<u32>(m.context, 0u32)
+    let hn: u64 = match m.lstm {
+        .Some(l) => l.hidden
+        .None => 0
+    }
+    let h = Vec.filled<f32>(hn, 0.0f32)
+    let c = Vec.filled<f32>(hn, 0.0f32)
+    if m.lstm is .Some(l) {
+        let r0 = m.dec_emb.row(0)
+        l.step(r0.view_of(), mut h.items.slice_mut(0, hn), mut c.items.slice_mut(0, hn))
+    }
+    let out = m.decoder_out(ctx.view_of(), h.view_of(), lang)
+    Decoding { ctx, out, h, c, lang, skip: 0, run: 0 }
+}
+
+priv fn Model.advance(m: Model, mut dec: Decoding, id: u32) needs { Blas } {
+    dec.ctx.push(id)
+    if m.lstm is .Some(l) {
+        let row = m.dec_emb.row(id)
+        let hn = l.hidden
+        l.step(row.view_of(), mut dec.h.items.slice_mut(0, hn), mut dec.c.items.slice_mut(0, hn))
+    }
+    dec.out = m.decoder_out(dec.ctx.view_of(), dec.h.view_of(), dec.lang)
+}
+
+// ---- Greedy & Beam Search ----
+
+priv fn argmax_from(v: [f32], from: u64) -> u64 {
+    let best = from
+    for j in (from + 1)..v.len() {
+        if v[j] > v[best] { best = j }
+    }
+    best
+}
+
+pub fn Model.greedy(m: Model, enc: [f32], t: u64, lang: u64, mut dec: Decoding, frame0: u32) -> Vec<Token> needs { Blas } {
+    if m.dur is .Some(dur) {
+        return m.greedy_tdt(dur, enc, t, lang, mut dec, frame0)
+    }
+    let ep = m.joiner.enc.apply(enc, t)
+    let jd = m.joiner.enc.out_dim()
+    let jo = m.joiner.out[lang]
+    let toks: Vec<Token> = []
+    let h = Vec.filled<f32>(jd, 0.0f32)
+    for i in 0u64..t {
+        let eoff = i * jd
+        for _ in 0u64..MAX_SYMBOLS {
+            for c in 0u64..jd { h[c] = std.f32.tanh(ep[eoff + c] + dec.out[c]) }
+            let logit = jo.lin.apply(h.view_of(), 1)
+            let best = argmax_from(logit.view_of(), 0)
+            let id = jo.ids[best]
+            if id == 0 { break }
+            let max_v = logit[best]
+            let lse = log_sum_exp(logit.view_of(), max_v)
+            toks.push(Token { id, frame: frame0 + i.to_u32(), logp: max_v - lse })
+            m.advance(mut dec, id)
+        }
+    }
+    toks
+}
+
+priv fn Model.greedy_tdt(m: Model, dur: Linear, enc: [f32], t: u64, lang: u64, mut dec: Decoding, frame0: u32) -> Vec<Token> needs { Blas } {
+    let ep = m.joiner.enc.apply(enc, t)
+    let jd = m.joiner.enc.out_dim()
+    let jo = m.joiner.out[lang]
+    let toks: Vec<Token> = []
+    let h = Vec.filled<f32>(jd, 0.0f32)
+    let i = dec.skip
+    while i < t {
+        let eoff = i * jd
+        for c in 0u64..jd { h[c] = std.f32.tanh(ep[eoff + c] + dec.out[c]) }
+        let logit = jo.lin.apply(h.view_of(), 1)
+        let dl = dur.apply(h.view_of(), 1)
+        let best = argmax_from(logit.view_of(), 0)
+        let id = jo.ids[best]
+        let d: u64 = 1
+        if id == 0 {
+            d = argmax_from(dl.view_of(), 1)
+            dec.run = 0
+        } else {
+            d = argmax_from(dl.view_of(), 0)
+            let max_v = logit[best]
+            let lse = log_sum_exp(logit.view_of(), max_v)
+            toks.push(Token { id, frame: frame0 + i.to_u32(), logp: max_v - lse })
+            m.advance(mut dec, id)
+            dec.run = if d == 0 { dec.run + 1 } else { 0 }
+            if dec.run >= TDT_MAX_SYM {
+                d = 1
+                dec.run = 0
+            }
+        }
+        i += d
+    }
+    dec.skip = if i >= t { i - t } else { 0 }
+    toks
+}
+
+priv struct Hyp {
+    pub dec: Decoding
+    pub logp: f32
+    pub toks: Vec<Token>
+}
+
+priv fn same_toks(a: [Token], b: [Token]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i].id != b[i].id { return false }
+    }
+    true
+}
+
+priv fn merge_hyp(mut list: Vec<Hyp>, move hy: Hyp) {
+    for i in 0u64..list.len() {
+        if same_toks(list[i].toks.view_of(), hy.toks.view_of()) {
+            let a = std.f32.max(list[i].logp, hy.logp)
+            let b = std.f32.min(list[i].logp, hy.logp)
+            list[i].logp = a + std.f32.ln(1.0f32 + std.f32.exp(b - a))
+            return
+        }
+    }
+    list.push(move hy)
+}
+
+priv fn Model.beam_rnnt(m: Model, enc: [f32], t: u64, lang: u64, beam: u64) -> Vec<Token> needs { Blas } {
+    if t == 0 { return [] }
+    let ep = m.joiner.enc.apply(enc, t)
+    let jd = m.joiner.enc.out_dim()
+    let jo = m.joiner.out[lang]
+    let hyps: Vec<Hyp> = [Hyp { dec: m.new_decoding(lang), logp: 0.0f32, toks: [] }]
+
+    for i in 0u64..t {
+        let nh = hyps.len()
+        let hrows = Vec.filled<f32>(nh * jd, 0.0f32)
+        let eoff = i * jd
+        for hi in 0u64..nh {
+            let hoff = hi * jd
+            for c in 0u64..jd { hrows[hoff + c] = std.f32.tanh(ep[eoff + c] + hyps[hi].dec.out[c]) }
+        }
+        let lg = jo.lin.apply(hrows.view_of(), nh)
+        let vn = lg.len() / nh
+
+        // Keep top `beam` candidates: (score, hi, k, tok_logp)
+        let cands: Vec<(f32, u64, u64, f32)> = []
+        for hi in 0u64..nh {
+            let loff = hi * vn
+            let logit = lg.view_of()[loff..loff + vn]
+            let max_v = logit[0]
+            for j in 1u64..vn { if logit[j] > max_v { max_v = logit[j] } }
+            let lse = log_sum_exp(logit, max_v)
+            let base = hyps[hi].logp
+            for k in 0u64..vn {
+                let lp = logit[k] - lse
+                let sc = base + lp
+                if cands.len() < beam || sc > cands[cands.len() - 1].0 {
+                    let pos = cands.len()
+                    for p in 0u64..cands.len() {
+                        if sc > cands[p].0 { pos = p; break }
+                    }
+                    cands.push((sc, hi, k, lp))
+                    let j = cands.len() - 1
+                    while j > pos {
+                        let tmp = cands[j]
+                        cands[j] = cands[j - 1]
+                        cands[j - 1] = tmp
+                        j -= 1
+                    }
+                    if cands.len() > beam { cands.truncate(beam) }
+                }
+            }
+        }
+
+        let next: Vec<Hyp> = []
+        for cand in cands {
+            let (sc, hi, k, lp) = cand
+            let id = jo.ids[k]
+            let hy = hyps[hi].clone()
+            hy.logp = sc
+            if id != 0 {
+                hy.toks.push(Token { id, frame: i.to_u32(), logp: lp })
+                m.advance(mut hy.dec, id)
+            }
+            merge_hyp(mut next, move hy)
+        }
+        hyps = move next
+    }
+
+    let best_i: u64 = 0
+    for i in 1u64..hyps.len() {
+        if hyps[i].logp > hyps[best_i].logp { best_i = i }
+    }
+    hyps[best_i].toks.clone()
+}
+
+priv struct TdtHyp {
+    pub dec: Decoding
+    pub logp: f32
+    pub toks: Vec<Token>
+    pub pending: bool        // its last token hasn't gone through the decoder yet
+}
+
+priv fn merge_tdt(mut list: Vec<TdtHyp>, move hy: TdtHyp) {
+    for i in 0u64..list.len() {
+        if same_toks(list[i].toks.view_of(), hy.toks.view_of()) {
+            let a = std.f32.max(list[i].logp, hy.logp)
+            let b = std.f32.min(list[i].logp, hy.logp)
+            list[i].logp = a + std.f32.ln(1.0f32 + std.f32.exp(b - a))
+            return
+        }
+    }
+    list.push(move hy)
+}
+
+priv fn Model.catch_up(m: Model, mut hy: TdtHyp) needs { Blas } {
+    if !hy.pending { return }
+    hy.pending = false
+    let id = hy.toks[hy.toks.len() - 1].id
+    m.advance(mut hy.dec, id)
+}
+
+priv fn log_softmax(v: [f32]) -> Vec<f32> {
+    let top = v[argmax_from(v, 0)]
+    let lse = log_sum_exp(v, top)
+    let out = Vec.with_capacity<f32>(v.len())
+    for x in v { out.push(x - lse) }
+    out
+}
+
+/// The places of the `n` highest values, highest first.
+priv fn top_places(v: [f32], n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0u64..v.len() {
+        if out.len() == n && !(v[i] > v[out[n - 1]]) { continue }
+        out.push(i)
+        let j = out.len() - 1
+        while j > 0 && v[out[j]] > v[out[j - 1]] {
+            let x = out[j]
+            out[j] = out[j - 1]
+            out[j - 1] = x
+            j -= 1
+        }
+        if out.len() > n { out.truncate(n) }
+    }
+    out
+}
+
+/// Beam search for models that also predict how many frames a token lasts: over tokens and durations. A
+/// hypothesis waits in the bucket of the frame it moved on to.
+priv fn Model.beam_tdt(m: Model, dur: Linear, enc: [f32], t: u64, lang: u64, beam: u64) -> Vec<Token> needs { Blas } {
+    if t == 0 { return [] }
+    let ep = m.joiner.enc.apply(enc, t)
+    let jd = m.joiner.enc.out_dim()
+    let jo = m.joiner.out[lang]
+    // the last bucket is for hypotheses past the end
+    let buckets: Vec<Vec<TdtHyp>> = []
+    for _ in 0u64..t + 1 { buckets.push([]) }
+    buckets[0].push(TdtHyp { dec: m.new_decoding(lang), logp: 0.0f32, toks: [], pending: false })
+    for i in 0u64..t {
+        let cur = std.mem.take(mut buckets[i])
+        for _ in 0u64..TDT_MAX_SYM + 1 {
+            if cur.is_empty() { break }
+            let scores: Vec<f32> = []
+            for hy in cur { scores.push(hy.logp) }
+            let kept: Vec<TdtHyp> = []
+            for k in top_places(scores.view_of(), beam) { kept.push(cur[k].clone()) }
+            let n = kept.len()
+            let rows = Vec.filled<f32>(n * jd, 0.0f32)
+            for h in 0u64..n {
+                m.catch_up(mut kept[h])
+                for c in 0u64..jd { rows[h * jd + c] = std.f32.tanh(ep[i * jd + c] + kept[h].dec.out[c]) }
+            }
+            let lt_all = jo.lin.apply(rows.view_of(), n)
+            let ld_all = dur.apply(rows.view_of(), n)
+            let vn = lt_all.len() / n
+            let dn = ld_all.len() / n
+            let stay: Vec<TdtHyp> = []   // tokens without duration: the same frame again
+            for h in 0u64..n {
+                let lt = log_softmax(lt_all.view_of()[h * vn..(h + 1) * vn])
+                let ld = log_softmax(ld_all.view_of()[h * dn..(h + 1) * dn])
+                let pairs: Vec<(u64, u64)> = []
+                let sums: Vec<f32> = []
+                for k in top_places(lt.view_of(), beam) {
+                    for d in 0u64..dn {
+                        // a blank always moves on
+                        if jo.ids[k] == 0 && d == 0 { continue }
+                        pairs.push((k, d))
+                        sums.push(lt[k] + ld[d])
+                    }
+                }
+                for c in top_places(sums.view_of(), beam) {
+                    let (k, d) = pairs[c]
+                    let nh = kept[h].clone()
+                    nh.logp += sums[c]
+                    if jo.ids[k] != 0 {
+                        nh.toks.push(Token { id: jo.ids[k], frame: i.to_u32(), logp: lt[k] })
+                        nh.pending = true
+                    }
+                    if d == 0 { merge_tdt(mut stay, move nh) } else { merge_tdt(mut buckets[std.num.min(i + d, t)], move nh) }
+                }
+            }
+            cur = move stay
+        }
+        // still on this frame after that many tokens: on by one
+        for hy in cur {
+            let nh = hy.clone()
+            m.catch_up(mut nh)
+            merge_tdt(mut buckets[i + 1], move nh)
+        }
+    }
+    let ends: Vec<f32> = []
+    for hy in buckets[t] { ends.push(hy.logp) }
+    if ends.is_empty() { return [] }
+    buckets[t][argmax_from(ends.view_of(), 0)].toks.clone()
+}
+
+pub fn Model.encode_full(m: Model, feats: [f32], t: u64, lang: u64) -> (Vec<f32>, u64) needs { Blas } {
+    if m.zap is .Some(z) {
+        return z.encode(feats, t, m.lang_vec[lang].view_of(), 0, 0)
+    }
+    if m.zip is .Some(z) {
+        return z.encode_full(feats, t, m.lang_vec[lang].view_of())
+    }
+    ([], 0)
+}
+
+pub fn Model.encode_audio(m: Model, audio: [f32], lang: u64) -> (Vec<f32>, u64) needs { Blas } {
+    let t = fbank_num_frames(audio.len())
+    if t < 16 { return ([], 0) }
+    let fb = Fbank.new()
+    let feats = fb.frames(audio, 0, t)
+    m.encode_full(feats.view_of(), t, lang)
+}
+
+pub fn Model.search(m: Model, enc: [f32], te: u64, lang: u64, beam: u64) -> Vec<Token> needs { Blas } {
+    if te == 0 { return [] }
+    if beam > 1 {
+        if m.dur is .Some(dur) { return m.beam_tdt(dur, enc, te, lang, beam) }
+        return m.beam_rnnt(enc, te, lang, beam)
+    }
+    let dec = m.new_decoding(lang)
+    m.greedy(enc, te, lang, mut dec, 0)
+}
+
+pub fn Model.full(m: Model, audio: [f32], lang: u64, beam: u64) -> Vec<Token> needs { Blas } {
+    let (enc, te) = m.encode_audio(audio, lang)
+    m.search(enc.view_of(), te, lang, beam)
+}
+
+pub fn Model.has_head(m: Model) -> bool { m.head.is_some() }
+
+pub fn Model.eou_prob(m: Model, enc: [f32], te: u64, lang: u64) -> Option<f32> needs { Blas } {
+    let .Some(head) = m.head else { return .None }
+    if te == 0 { return .None }
+    let d = m.enc_dim
+    let dec = m.new_decoding(lang)
+    let toks = m.greedy(enc, te, lang, mut dec, 0)
+    let ids: Vec<u32> = []
+    for tk in toks { if tk.id != EOU_TOKEN { ids.push(tk.id) } }
+    let ctx = Vec.filled<u32>(m.context, 0u32)
+    for id in ids { ctx.push(id) }
+    let y = m.decoder_y(ctx.view_of())
+    if m.lstm is .Some(l) {
+        let hn = l.hidden
+        let hs = Vec.filled<f32>(hn, 0.0f32)
+        let cs = Vec.filled<f32>(hn, 0.0f32)
+        let r0 = m.dec_emb.row(0)
+        l.step(r0.view_of(), mut hs.items.slice_mut(0, hn), mut cs.items.slice_mut(0, hn))
+        for id in ids {
+            let ri = m.dec_emb.row(id)
+            l.step(ri.view_of(), mut hs.items.slice_mut(0, hn), mut cs.items.slice_mut(0, hn))
+        }
+        let p = l.proj.apply(hs.view_of(), 1)
+        for i in 0u64..y.len() { y[i] += l.gate * p[i] }
+    }
+
+    let valid = std.num.min(te, HEAD_K)
+    let slice_start = (te - valid) * d
+    let h = head.e.apply(enc[slice_start..te * d], valid)
+    gelu_inplace(mut h.items.slice_mut(0, h.len()))
+    let hd = h.len() / valid
+    for i in 0u64..valid {
+        let hoff = i * hd
+        let poff = (HEAD_K - valid + i) * hd
+        for c in 0u64..hd { h[hoff + c] += head.pos[poff + c] }
+    }
+    let sc = head.att.apply(h.view_of(), valid)
+    softmax_inplace(mut sc.items.slice_mut(0, sc.len()))
+    let pooled = Vec.filled<f32>(hd, 0.0f32)
+    for i in 0u64..valid {
+        let w = sc[i]
+        let hoff = i * hd
+        for c in 0u64..hd { pooled[c] += w * h[hoff + c] }
+    }
+    let dh = head.d.apply(y.view_of(), 1)
+    gelu_inplace(mut dh.items.slice_mut(0, dh.len()))
+    let feat = Vec.with_capacity<f32>(2 * hd + dh.len())
+    for v in pooled { feat.push(v) }
+    let last_off = (valid - 1) * hd
+    for c in 0u64..hd { feat.push(h[last_off + c]) }
+    for v in dh { feat.push(v) }
+    let o1 = head.out0.apply(feat.view_of(), 1)
+    gelu_inplace(mut o1.items.slice_mut(0, o1.len()))
+    let o2 = head.out2.apply(o1.view_of(), 1)
+    .Some(sigmoid(o2[0]))
+}
+
+// ---- Word Assembly & Text Formatting ----
+
+/// "▁" starts a word, on its own too ("▁" + "14" + "%"); anything else sticks to the word before.
+pub fn tokens_to_words(pieces: [str], toks: [Token], t0: f64) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let sp = "▁"
+    for tk in toks {
+        if tk.id == EOU_TOKEN { continue }
+        let idx = tk.id.to_u64()
+        let p = if idx < pieces.len() { pieces[idx].clone() } else { "" }
+        if p.is_empty() { continue }
+        let t = (t0 + tk.frame.to_f64() * 0.04).to_f32()
+        let clean = p.replace(sp, "")
+        if !p.starts_with(sp) && !out.is_empty() {
+            let last_i = out.len() - 1
+            out[last_i].text.push(clean)
+            out[last_i].end = t
+        } else {
+            let start_t = std.f32.max(0.0f32, t - 0.28f32)
+            out.push(Word { text: clean, start: start_t, end: t, join: false })
+        }
+    }
+    let kept: Vec<Word> = []
+    for w in out { if !w.text.is_empty() { kept.push(w.clone()) } }
+    kept
+}
+
+pub fn words_to_text(ws: [Word]) -> str {
+    let out = ""
+    for i in 0u64..ws.len() {
+        if i > 0 && !ws[i].join { out.push(" ") }
+        out.push(ws[i].text)
+    }
+    out
+}
+
+pub fn cap_first(w: str) -> str {
+    if w.is_empty() { return "" }
+    let b = w.byte(0)
+    if b >= 97 && b <= 122 {
+        let out = std.bytes.Bytes.with_capacity(w.len())
+        out.push_byte(b - 32)
+        let rest = std.bytes.of_str(w)
+        if rest.len() > 1 { out.push_bytes(rest.view_of()[1..rest.len()]) }
+        return out.to_str() catch { std.Malformed { .. } => w.clone() }
+    }
+    w.clone()
+}
+
+/// Whether a word ends a sentence; `ends` holds the language's own marks for that (Chinese 。？！).
+pub fn is_sentence_end(w: str, ends: str) -> bool {
+    has_last_char_in(w, ends) || w.ends_with(".") || w.ends_with("?") || w.ends_with("!") || w.ends_with("…")
+        || w.ends_with(".\"") || w.ends_with("?\"") || w.ends_with("!\"")
+}
+
+/// Whether the last character of `w` is one of `set`.
+pub fn has_last_char_in(w: str, set: str) -> bool {
+    if w.is_empty() || set.is_empty() { return false }
+    let at = w.len() - 1
+    while at > 0 && w.byte(at) & 192 == 128 { at -= 1 }
+    set.contains(w[at..w.len()])
+}

@@ -1,0 +1,563 @@
+namespace tinyasr
+
+// Telegram TinyLID (78-language spoken language identification, ~4.2 MB INT4 Whisper-tiny encoder)
+// implemented in 100% pure Blood. Auto-detects the spoken language so Recor selects the right
+// TinyASR model pack automatically (default: Auto, with manual override).
+
+priv const LID_N_FFT: u64 = 400
+priv const LID_HOP: u64 = 160
+priv const LID_N_BINS: u64 = 201
+priv const LID_MAX_SAMPLES: u64 = 480000 // 30s @ 16 kHz
+priv const LID_MAX_POS: u64 = 1500
+
+priv struct LidLayer {
+    pub ln1_w: Vec<f32>
+    pub ln1_b: Vec<f32>
+    pub qkv: Linear
+    pub o: Linear
+    pub ln2_w: Vec<f32>
+    pub ln2_b: Vec<f32>
+    pub fc1: Linear
+    pub fc2: Linear
+}
+
+pub struct LidModel {
+    n_mels: u64
+    d: u64
+    heads: u64
+    pub langs: Vec<str>
+    mel_filters: Vec<f32> // n_mels x 201
+    hann: Vec<f32>
+    tw16_re: Vec<f32>
+    tw16_im: Vec<f32>
+    tw25_re: Vec<f32>
+    tw25_im: Vec<f32>
+    tw400_re: Vec<f32>
+    tw400_im: Vec<f32>
+    pos: Vec<f32>
+    conv1: Linear
+    conv2: Linear
+    layers: Vec<LidLayer>
+    ln_out_w: Vec<f32>
+    ln_out_b: Vec<f32>
+    pool: Vec<f32>
+    pool_b: f32
+    norm_w: Vec<f32>
+    norm_b: Vec<f32>
+    head: Linear
+}
+
+priv fn lid_u32(b: [u8], mut p: u64) -> u64 fails { ModelError } {
+    if p + 4 > b.len() { fail ModelError { msg: "tinylid: truncated u32" } }
+    let v = b[p].to_u32() | (b[p + 1].to_u32() << 8) | (b[p + 2].to_u32() << 16) | (b[p + 3].to_u32() << 24)
+    p += 4
+    v.to_u64()
+}
+
+priv fn lid_u16(b: [u8], p: u64) -> u16 {
+    b[p].to_u16() | (b[p + 1].to_u16() << 8)
+}
+
+priv fn lid_f16(h: u16) -> f32 {
+    let hu = h.to_u32()
+    let s = (hu >> 15) & 1
+    let e = (hu >> 10) & 31
+    let m = hu & 1023
+    let bits: u32 = if e == 0 {
+        if m == 0 { s << 31 } else {
+            let ee: u32 = 127 - 15 + 1
+            let mm = m
+            while (mm & 1024) == 0 { mm <<= 1; ee -= 1 }
+            (s << 31) | (ee << 23) | ((mm & 1023) << 13)
+        }
+    } else if e == 31 {
+        (s << 31) | (255 << 23) | (m << 13)
+    } else {
+        (s << 31) | ((e + 127 - 15) << 23) | (m << 13)
+    }
+    std.f32.from_bits(bits)
+}
+
+priv fn lid_f32s(b: [u8], mut p: u64, n: u64) -> Vec<f32> fails { ModelError } {
+    if p + n * 4 > b.len() { fail ModelError { msg: "tinylid: truncated f32s" } }
+    let out = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        let q = p + i * 4
+        let u = b[q].to_u32() | (b[q + 1].to_u32() << 8) | (b[q + 2].to_u32() << 16) | (b[q + 3].to_u32() << 24)
+        out.push(std.f32.from_bits(u))
+    }
+    p += n * 4
+    out
+}
+
+priv fn lid_mat(b: [u8], mut p: u64, rows: u64, cols: u64) -> Vec<f32> fails { ModelError } {
+    if p >= b.len() { fail ModelError { msg: "tinylid: truncated mat" } }
+    let kind = b[p]
+    p += 1
+    let r = lid_u32(b, mut p)?
+    let c = lid_u32(b, mut p)?
+    if r != rows || c != cols { fail ModelError { msg: "tinylid: unexpected mat shape" } }
+    let n = rows * cols
+    if kind == 0 {
+        return lid_f32s(b, mut p, n)?
+    }
+    if kind == 1 {
+        let group = lid_u32(b, mut p)?
+        if group == 0 || n % group != 0 || n % 2 != 0 { fail ModelError { msg: "tinylid: bad quant group" } }
+        let ns = n / group
+        if p + ns * 2 + n / 2 > b.len() { fail ModelError { msg: "tinylid: truncated int4 mat" } }
+        let scales = Vec.with_capacity<f32>(ns)
+        for i in 0u64..ns { scales.push(lid_f16(lid_u16(b, p + i * 2))) }
+        p += ns * 2
+        let out = Vec.with_capacity<f32>(n)
+        for i in 0u64..n {
+            let byte = b[p + (i >> 1)]
+            let nib = if (i & 1) == 0 { byte & 15 } else { byte >> 4 }
+            out.push((nib.to_i32() - 8).to_f32() * scales[i / group])
+        }
+        p += n / 2
+        return out
+    }
+    fail ModelError { msg: "tinylid: unknown tensor kind" }
+}
+
+priv fn lid_vec(b: [u8], mut p: u64, n: u64) -> Vec<f32> fails { ModelError } {
+    lid_mat(b, mut p, n, 1)?
+}
+
+priv fn lid_linear(b: [u8], mut p: u64, rows: u64, cols: u64) -> Linear fails { ModelError } {
+    let data = lid_mat(b, mut p, rows, cols)?
+    let bias = lid_vec(b, mut p, rows)?
+    Linear { w: Weight.F32 { data, n: rows, k: cols }, bias }
+}
+
+priv fn lid_linear_qkv(b: [u8], mut p: u64, d: u64, q_scale: f32) -> Linear fails { ModelError } {
+    let q = lid_mat(b, mut p, d, d)?
+    let qb = lid_vec(b, mut p, d)?
+    let k = lid_mat(b, mut p, d, d)?
+    let v = lid_mat(b, mut p, d, d)?
+    let vb = lid_vec(b, mut p, d)?
+    let data = Vec.with_capacity<f32>(3 * d * d)
+    for x in q { data.push(x * q_scale) }
+    for x in k { data.push(x) }
+    for x in v { data.push(x) }
+    let bias = Vec.filled<f32>(3 * d, 0.0f32)
+    for i in 0u64..d { bias[i] = qb[i] * q_scale }
+    for i in 0u64..d { bias[2 * d + i] = vb[i] }
+    Linear { w: Weight.F32 { data, n: 3 * d, k: d }, bias }
+}
+
+priv fn layer_norm_inplace(mut x: [f32], d: u64, w: [f32], b: [f32]) {
+    let rows = x.len() / d
+    let inv_d = 1.0f32 / d.to_f32()
+    for r in 0u64..rows {
+        let off = r * d
+        let sum = 0.0f32
+        for c in 0u64..d { sum += x[off + c] }
+        let mean = sum * inv_d
+        let var = 0.0f32
+        for c in 0u64..d {
+            let df = x[off + c] - mean
+            var += df * df
+        }
+        let inv_std = 1.0f32 / std.f32.sqrt(var * inv_d + 1e-5f32)
+        for c in 0u64..d {
+            x[off + c] = (x[off + c] - mean) * inv_std * w[c] + b[c]
+        }
+    }
+}
+
+priv fn lid_im2col(x: [f32], frames: u64, ch: u64, out_frames: u64, stride: u64) -> Vec<f32> {
+    let col = Vec.filled<f32>(out_frames * ch * 3, 0.0f32)
+    for t in 0u64..out_frames {
+        let row_off = t * ch * 3
+        for j in 0u64..3 {
+            let src = (t * stride + j).to_i64() - 1
+            if src < 0 || src.to_u64() >= frames { continue }
+            let soff = src.to_u64() * ch
+            for i in 0u64..ch { col[row_off + i * 3 + j] = x[soff + i] }
+        }
+    }
+    col
+}
+
+priv fn fft5(mut r: [f32], mut im: [f32]) {
+    let c1 = 0.309017f32
+    let s1 = 0.9510565f32
+    let c2 = -0.809017f32
+    let s2 = 0.58778524f32
+    let t1r = r[1] + r[4]
+    let t1i = im[1] + im[4]
+    let t2r = r[2] + r[3]
+    let t2i = im[2] + im[3]
+    let t3r = r[1] - r[4]
+    let t3i = im[1] - im[4]
+    let t4r = r[2] - r[3]
+    let t4i = im[2] - im[3]
+    let r0 = r[0]
+    let i0 = im[0]
+    r[0] = r0 + t1r + t2r
+    im[0] = i0 + t1i + t2i
+    let m1r = r0 + c1 * t1r + c2 * t2r
+    let m1i = i0 + c1 * t1i + c2 * t2i
+    let m2r = r0 + c2 * t1r + c1 * t2r
+    let m2i = i0 + c2 * t1i + c1 * t2i
+    let s1r = s1 * t3i + s2 * t4i
+    let s1i = -(s1 * t3r + s2 * t4r)
+    let s2r = s2 * t3i - s1 * t4i
+    let s2i = -(s2 * t3r - s1 * t4r)
+    r[1] = m1r + s1r
+    im[1] = m1i + s1i
+    r[4] = m1r - s1r
+    im[4] = m1i - s1i
+    r[2] = m2r + s2r
+    im[2] = m2i + s2i
+    r[3] = m2r - s2r
+    im[3] = m2i - s2i
+}
+
+priv fn lid_fft400_power(m: LidModel, x: [f32], mut out: [f32]) {
+    let bitrev: [u64; 16] = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15]
+    let gr = Vec.filled<f32>(16 * 25, 0.0f32)
+    let gi = Vec.filled<f32>(16 * 25, 0.0f32)
+    let rr: [f32; 16] = [0.0f32; 16]
+    let ii: [f32; 16] = [0.0f32; 16]
+
+    for n2 in 0u64..25 {
+        for n1 in 0u64..16 {
+            let idx = 25 * n1 + n2
+            rr[bitrev[n1]] = x[idx] * m.hann[idx]
+            ii[n1] = 0.0f32
+        }
+        let s: u64 = 0
+        while s < 16 {
+            let a = rr[s]
+            let b = rr[s + 1]
+            rr[s] = a + b
+            rr[s + 1] = a - b
+            s += 2
+        }
+        let len: u64 = 4
+        while len <= 16 {
+            let half = len / 2
+            let step = 16 / len
+            let st: u64 = 0
+            while st < 16 {
+                for k in 0u64..half {
+                    let tw = k * step
+                    let c = m.tw16_re[tw]
+                    let d = m.tw16_im[tw]
+                    let a = st + k
+                    let b = a + half
+                    let xr = rr[b] * c - ii[b] * d
+                    let xi = rr[b] * d + ii[b] * c
+                    rr[b] = rr[a] - xr
+                    ii[b] = ii[a] - xi
+                    rr[a] += xr
+                    ii[a] += xi
+                }
+                st += len
+            }
+            len <<= 1
+        }
+        for k1 in 0u64..16 {
+            let tw = (k1 * n2) % LID_N_FFT
+            let c = m.tw400_re[tw]
+            let d = m.tw400_im[tw]
+            gr[k1 * 25 + n2] = rr[k1] * c - ii[k1] * d
+            gi[k1 * 25 + n2] = rr[k1] * d + ii[k1] * c
+        }
+    }
+
+    let tr = Vec.filled<f32>(25, 0.0f32)
+    let ti = Vec.filled<f32>(25, 0.0f32)
+    for k1 in 0u64..16 {
+        let base = k1 * 25
+        for m2 in 0u64..5 {
+            let r5: [f32; 5] = [gr[base + m2], gr[base + 5 + m2], gr[base + 10 + m2], gr[base + 15 + m2], gr[base + 20 + m2]]
+            let i5: [f32; 5] = [gi[base + m2], gi[base + 5 + m2], gi[base + 10 + m2], gi[base + 15 + m2], gi[base + 20 + m2]]
+            fft5(mut r5, mut i5)
+            for q1 in 0u64..5 {
+                let tw = (q1 * m2) % 25
+                let c = m.tw25_re[tw]
+                let d = m.tw25_im[tw]
+                tr[q1 * 5 + m2] = r5[q1] * c - i5[q1] * d
+                ti[q1 * 5 + m2] = r5[q1] * d + i5[q1] * c
+            }
+        }
+        for q1 in 0u64..5 {
+            fft5(mut tr.items.slice_mut(q1 * 5, q1 * 5 + 5), mut ti.items.slice_mut(q1 * 5, q1 * 5 + 5))
+            for q2 in 0u64..5 {
+                let k2 = 5 * q2 + q1
+                let k = 16 * k2 + k1
+                if k < LID_N_BINS {
+                    let vr = tr[q1 * 5 + q2]
+                    let vi = ti[q1 * 5 + q2]
+                    out[k] = vr * vr + vi * vi
+                }
+            }
+        }
+    }
+}
+
+pub fn LidModel.from_bytes(b: [u8]) -> LidModel fails { ModelError } {
+    if b.len() < 32 || b[0] != 84 || b[1] != 76 || b[2] != 73 || b[3] != 68 {
+        fail ModelError { msg: "not a tinylid v1 model file" }
+    }
+    let p: u64 = 4
+    let ver = lid_u32(b, mut p)?
+    if ver != 1 { fail ModelError { msg: "unsupported tinylid version" } }
+    let n_mels = lid_u32(b, mut p)?
+    let d = lid_u32(b, mut p)?
+    let heads = lid_u32(b, mut p)?
+    let n_layers = lid_u32(b, mut p)?
+    let n_langs = lid_u32(b, mut p)?
+    if heads == 0 || d == 0 || d % heads != 0 || d % 2 != 0 || d > 8192 || n_layers > 64 || n_mels == 0 || n_mels > 1024 || n_langs == 0 || n_langs > 4096 {
+        fail ModelError { msg: "tinylid: bad model header" }
+    }
+    let ffn: Vec<u64> = []
+    for _ in 0u64..n_layers {
+        let f = lid_u32(b, mut p)?
+        if f == 0 || f > 65536 { fail ModelError { msg: "tinylid: bad model header" } }
+        ffn.push(f)
+    }
+
+    let langs: Vec<str> = []
+    for _ in 0u64..n_langs {
+        if p >= b.len() { fail ModelError { msg: "tinylid: truncated lang" } }
+        let len = b[p].to_u64()
+        p += 1
+        if p + len > b.len() { fail ModelError { msg: "tinylid: truncated lang name" } }
+        // Split on NUL if close languages are appended after '\0'.
+        let end = p
+        while end < p + len && b[end] != 0 { end += 1 }
+        let code = std.text.from_utf8_lossy(b[p..end])
+        let mapped = if code == "ckb" { "ku-Sorani" } else if code == "kmr" { "ku-Kurmanji" } else { code }
+        langs.push(move mapped)
+        p += len
+    }
+
+    let mel_filters = lid_f32s(b, mut p, n_mels * LID_N_BINS)?
+    let conv1 = lid_linear(b, mut p, d, n_mels * 3)?
+    let conv2 = lid_linear(b, mut p, d, d * 3)?
+    let q_scale = 1.0f32 / std.f32.sqrt((d / heads).to_f32())
+    let layers: Vec<LidLayer> = []
+    for i in 0u64..n_layers {
+        let f = ffn[i]
+        let ln1_w = lid_vec(b, mut p, d)?
+        let ln1_b = lid_vec(b, mut p, d)?
+        let qkv = lid_linear_qkv(b, mut p, d, q_scale)?
+        let o = lid_linear(b, mut p, d, d)?
+        let ln2_w = lid_vec(b, mut p, d)?
+        let ln2_b = lid_vec(b, mut p, d)?
+        let fc1 = lid_linear(b, mut p, f, d)?
+        let fc2 = lid_linear(b, mut p, d, f)?
+        layers.push(LidLayer { ln1_w, ln1_b, qkv, o, ln2_w, ln2_b, fc1, fc2 })
+    }
+    let ln_out_w = lid_vec(b, mut p, d)?
+    let ln_out_b = lid_vec(b, mut p, d)?
+    let pool = lid_mat(b, mut p, 1, d)?
+    let pool_bv = lid_vec(b, mut p, 1)?
+    let norm_w = lid_vec(b, mut p, d)?
+    let norm_b = lid_vec(b, mut p, d)?
+    let head = lid_linear(b, mut p, n_langs, d)?
+    if p != b.len() { fail ModelError { msg: "tinylid: trailing bytes" } }
+
+    let hann = Vec.with_capacity<f32>(LID_N_FFT)
+    for n in 0u64..LID_N_FFT {
+        hann.push((0.5 - 0.5 * std.f64.cos(2.0 * std.f64.PI * n.to_f64() / LID_N_FFT.to_f64())).to_f32())
+    }
+    let tw16_re = Vec.with_capacity<f32>(8)
+    let tw16_im = Vec.with_capacity<f32>(8)
+    for k in 0u64..8 {
+        let a = -2.0 * std.f64.PI * k.to_f64() / 16.0
+        tw16_re.push(std.f64.cos(a).to_f32())
+        tw16_im.push(std.f64.sin(a).to_f32())
+    }
+    let tw25_re = Vec.with_capacity<f32>(25)
+    let tw25_im = Vec.with_capacity<f32>(25)
+    for k in 0u64..25 {
+        let a = -2.0 * std.f64.PI * k.to_f64() / 25.0
+        tw25_re.push(std.f64.cos(a).to_f32())
+        tw25_im.push(std.f64.sin(a).to_f32())
+    }
+    let tw400_re = Vec.with_capacity<f32>(LID_N_FFT)
+    let tw400_im = Vec.with_capacity<f32>(LID_N_FFT)
+    for k in 0u64..LID_N_FFT {
+        let a = -2.0 * std.f64.PI * k.to_f64() / LID_N_FFT.to_f64()
+        tw400_re.push(std.f64.cos(a).to_f32())
+        tw400_im.push(std.f64.sin(a).to_f32())
+    }
+
+    let half = d / 2
+    let inc = std.f64.ln(10000.0) / (half - 1).to_f64()
+    let pos = Vec.filled<f32>(LID_MAX_POS * d, 0.0f32)
+    for t in 0u64..LID_MAX_POS {
+        for i in 0u64..half {
+            let a = t.to_f64() * std.f64.exp(-inc * i.to_f64())
+            pos[t * d + i] = std.f64.sin(a).to_f32()
+            pos[t * d + half + i] = std.f64.cos(a).to_f32()
+        }
+    }
+
+    LidModel {
+        n_mels, d, heads, langs, mel_filters, hann,
+        tw16_re, tw16_im, tw25_re, tw25_im, tw400_re, tw400_im, pos,
+        conv1, conv2, layers, ln_out_w, ln_out_b, pool, pool_b: pool_bv[0], norm_w, norm_b, head,
+    }
+}
+
+pub fn LidModel.from_file(path: str) -> LidModel needs { std.sys.Fs } fails { ModelError } {
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail ModelError { msg: "cannot read tinylid file '$path'" }
+    }
+    LidModel.from_bytes(raw.view_of())?
+}
+
+/// Predicts probability over all 78+ TinyLID languages for 16 kHz mono audio (Fast mode).
+pub fn LidModel.predict(m: LidModel, audio: [f32]) -> Vec<f32> needs { Blas } {
+    if audio.is_empty() { return [] }
+    let n = std.num.min(audio.len(), LID_MAX_SAMPLES)
+    let step = 2 * LID_HOP
+    let padded = std.num.max(1u64, (n + step - 1) / step) * step
+    let x = Vec.filled<f32>(padded, 0.0f32)
+    for i in 0u64..n { x[i] = audio[i] }
+
+    let frames = padded / LID_HOP
+    let last = padded.to_i64() - 1
+    let power = Vec.filled<f32>(frames * LID_N_BINS, 0.0f32)
+    let win: [f32; 400] = [0.0f32; 400]
+    for t in 0u64..frames {
+        let start = (t * LID_HOP).to_i64() - (LID_N_FFT / 2).to_i64()
+        for k in 0u64..LID_N_FFT {
+            let idx = start + k.to_i64()
+            if idx < 0 { idx = -idx }
+            if idx > last { idx = 2 * last - idx }
+            win[k] = x[std.num.clamp(idx, 0, last).to_u64()]
+        }
+        lid_fft400_power(m, win, mut power.items.slice_mut(t * LID_N_BINS, (t + 1) * LID_N_BINS))
+    }
+
+    let mel = gemm_nt(power.view_of(), m.mel_filters.view_of(), frames, m.n_mels, LID_N_BINS)
+    let max_v = -1e30f32
+    let log10_e = 0.4342944819032518f32
+    for i in 0u64..mel.len() {
+        let v = std.f32.ln(std.f32.max(mel[i], 1e-10f32)) * log10_e
+        mel[i] = v
+        if v > max_v { max_v = v }
+    }
+    let floor_v = max_v - 8.0f32
+    for i in 0u64..mel.len() {
+        let v = if mel[i] < floor_v { floor_v } else { mel[i] }
+        mel[i] = (v + 4.0f32) * 0.25f32
+    }
+
+    let d = m.d
+    let col1 = lid_im2col(mel.view_of(), frames, m.n_mels, frames, 1)
+    let h1 = m.conv1.apply(col1.view_of(), frames)
+    gelu_inplace(mut h1.items.slice_mut(0, h1.len()))
+
+    let t = frames / 2
+    let col2 = lid_im2col(h1.view_of(), frames, d, t, 2)
+    let cur = m.conv2.apply(col2.view_of(), t)
+    gelu_inplace(mut cur.items.slice_mut(0, cur.len()))
+    for i in 0u64..cur.len() { cur[i] += m.pos[i] }
+
+    let valid = std.num.clamp(n / step, 1u64, t)
+    let dh = d / m.heads
+    for li in 0u64..m.layers.len() {
+        let l = m.layers[li]
+        let rows = if li + 1 == m.layers.len() { valid } else { t }
+        let h = cur.clone()
+        layer_norm_inplace(mut h.items.slice_mut(0, h.len()), d, l.ln1_w.view_of(), l.ln1_b.view_of())
+        let qkv = l.qkv.apply(h.view_of(), t)
+        let ctx = Vec.filled<f32>(rows * d, 0.0f32)
+        let qh = Vec.filled<f32>(rows * dh, 0.0f32)
+        for hd in 0u64..m.heads {
+            let col0 = hd * dh
+            for i in 0u64..rows {
+                for c in 0u64..dh { qh[i * dh + c] = qkv[i * 3 * d + col0 + c] }
+            }
+            let att = gemm_attn_qk(qh.view_of(), rows, qkv.view_of(), t, dh, 3 * d, d + col0)
+            for i in 0u64..rows {
+                softmax_inplace(mut att.items.slice_mut(i * t, (i + 1) * t))
+            }
+            let out_h = gemm_attn_wv(att.view_of(), rows, t, qkv.view_of(), dh, 3 * d, 2 * d + col0)
+            for i in 0u64..rows {
+                for c in 0u64..dh { ctx[i * d + col0 + c] = out_h[i * dh + c] }
+            }
+        }
+        let next = Vec.with_capacity<f32>(rows * d)
+        for i in 0u64..(rows * d) { next.push(cur[i]) }
+        let o = l.o.apply(ctx.view_of(), rows)
+        add_inplace(mut next.items.slice_mut(0, next.len()), o.view_of())
+
+        let h2 = next.clone()
+        layer_norm_inplace(mut h2.items.slice_mut(0, h2.len()), d, l.ln2_w.view_of(), l.ln2_b.view_of())
+        let f = l.fc1.apply(h2.view_of(), rows)
+        gelu_inplace(mut f.items.slice_mut(0, f.len()))
+        let o2 = l.fc2.apply(f.view_of(), rows)
+        add_inplace(mut next.items.slice_mut(0, next.len()), o2.view_of())
+        cur = move next
+    }
+
+    layer_norm_inplace(mut cur.items.slice_mut(0, cur.len()), d, m.ln_out_w.view_of(), m.ln_out_b.view_of())
+
+    let score = Vec.with_capacity<f32>(valid)
+    for i in 0u64..valid {
+        let s = m.pool_b
+        let off = i * d
+        for c in 0u64..d { s += cur[off + c] * m.pool[c] }
+        score.push(s)
+    }
+    softmax_inplace(mut score.items.slice_mut(0, score.len()))
+    let pooled = Vec.filled<f32>(d, 0.0f32)
+    for i in 0u64..valid {
+        let w = score[i]
+        let off = i * d
+        for c in 0u64..d { pooled[c] += w * cur[off + c] }
+    }
+    layer_norm_inplace(mut pooled.items.slice_mut(0, d), d, m.norm_w.view_of(), m.norm_b.view_of())
+    let probs = m.head.apply(pooled.view_of(), 1)
+    softmax_inplace(mut probs.items.slice_mut(0, probs.len()))
+    probs
+}
+
+/// The probability of each of `codes`, in their order.
+pub fn LidModel.odds(m: LidModel, audio: [f32], codes: [str]) -> Vec<f32> needs { Blas } {
+    let probs = m.predict(audio)
+    let out: Vec<f32> = []
+    for c in codes {
+        let p = 0.0f32
+        for i in 0u64..std.num.min(probs.len(), m.langs.len()) {
+            if std.text.lower(m.langs[i]) == std.text.lower(c) { p = probs[i] }
+        }
+        out.push(p)
+    }
+    out
+}
+
+/// Auto-detects the top spoken language among `candidates` (or all 78 languages when `candidates` is empty).
+pub fn LidModel.detect(m: LidModel, audio: [f32], candidates: [str]) -> Option<(str, f32)> needs { Blas } {
+    let probs = m.predict(audio)
+    if probs.is_empty() { return .None }
+    let best_i: u64 = 0
+    let best_p = -1.0f32
+    let n = std.num.min(probs.len(), m.langs.len())
+    for i in 0u64..n {
+        let code = m.langs[i]
+        if code == "other" || code == "nospeech" { continue }
+        if !candidates.is_empty() {
+            let ok = for c in candidates {
+                if std.text.lower(c) == std.text.lower(code) { break true }
+            } else { false }
+            if !ok { continue }
+        }
+        if probs[i] > best_p {
+            best_p = probs[i]
+            best_i = i
+        }
+    }
+    if best_p < 0.0f32 { return .None }
+    .Some((m.langs[best_i].clone(), best_p))
+}

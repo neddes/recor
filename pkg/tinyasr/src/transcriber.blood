@@ -1,0 +1,510 @@
+namespace tinyasr
+
+// Incremental transcription, sentence by sentence. Ported from the reference implementation
+// (dkaraush/tinyasr `file.rs` + `session.rs`): audio is pushed in any amounts, Silero VAD runs as it
+// arrives, and a piece ends where the model's end-of-turn head says the speaker has finished, after 3 s
+// of silence, or at 20 s (then the words up to the last sentence end are kept and the rest is decoded
+// again with left context). Audio behind the open piece is dropped, so memory stays flat for hours.
+
+priv const FR: u64 = 640                // 40 ms frame at 16 kHz
+priv const CAP: u64 = 500               // longest piece: 20 s
+priv const LONG: u64 = 75               // silence that always ends a piece: 3 s
+priv const SEAM: u64 = 35               // silence no word runs across: 1.4 s. Decoded in one go, words on both
+                                        // sides of a long pause sometimes melt into one
+priv const PAUSE: u64 = 6               // silence after which the end-of-turn head is asked: 0.24 s
+priv const LOOKAHEAD: u64 = 25          // 1 s
+priv const BREATH: u64 = 12             // pause at which a change of language is looked for: 0.48 s
+priv const HOLE: u64 = 25               // speech without a word that is worth another look: 1 s
+priv const MAX_CTX: u64 = 100           // most left context a piece asks for: 4 s
+priv const TAIL_SAMPLES: u64 = 12800    // 0.8 s of silence after a piece, so its last word is written
+priv const LAG: f32 = 0.32f32            // how long after its sound a word is written
+priv const WORD_LEAD: f32 = 0.28f32     // `Word.start` is this much before its first token
+
+pub struct Transcriber {
+    cur: u64                            // the last sentence's language: an index into Recognizer.tongues
+    beam: u64
+    audio: Vec<f32>
+    vf: Vec<bool>
+    base: u64
+    vst: VadState
+    vad_in: bool
+    vad_done: u64
+    open0: u64
+    ctx: u64
+    said_to: u64                        // where the last word written ended
+    asked_to: u64
+    ended: bool
+    eof: bool
+    pub voiced: u64
+}
+
+/// `first`: the language it is probably in, as an index into the recognizer's.
+pub fn Transcriber.new(first: u64, beam: u64) -> Transcriber {
+    Transcriber {
+        cur: first, beam: std.num.max(1u64, beam), audio: [], vf: [], base: 0, vst: VadState.new(),
+        vad_in: false, vad_done: 0, open0: 0, ctx: 0, said_to: 0, asked_to: 0, ended: true, eof: false, voiced: 0,
+    }
+}
+
+pub fn Transcriber.push(mut t: Transcriber, pcm: [f32]) {
+    if t.eof { return }
+    for v in pcm { t.audio.push(v) }
+}
+
+pub fn Transcriber.finish(mut t: Transcriber) {
+    if t.eof { return }
+    t.eof = true
+    while t.audio.len() % FR != 0 { t.audio.push(0.0f32) }
+}
+
+priv fn Transcriber.total(t: Transcriber) -> u64 { t.base + t.audio.len() / FR }
+
+priv fn Transcriber.voiced_at(t: Transcriber, f: u64) -> bool {
+    f >= t.base && f - t.base < t.vf.len() && t.vf[f - t.base]
+}
+
+/// Runs the VAD up to frame `to` (or as far as there is audio).
+priv fn Transcriber.hear(mut t: Transcriber, m: Model, vad: Vad, to: u64) needs { Blas } {
+    let lim = std.num.min(to, t.total())
+    let f = t.base + t.vf.len()
+    let base_s = t.base * FR
+    while f < lim {
+        while t.vad_done + VAD_CHUNK <= (f + 1) * FR {
+            let off = t.vad_done - base_s
+            if off + VAD_CHUNK > t.audio.len() { break }
+            let p = vad.chunk(mut t.vst, t.audio.view_of()[off..off + VAD_CHUNK])
+            t.vad_in = p > m.vad_on || (t.vad_in && p > m.vad_off)
+            t.vad_done += VAD_CHUNK
+        }
+        t.vf.push(t.vad_in)
+        if t.vad_in { t.voiced += 1 }
+        f += 1
+    }
+}
+
+/// Drops audio no later piece can read.
+priv fn Transcriber.drop_old(mut t: Transcriber) {
+    let back = std.num.max(t.ctx, MAX_CTX)
+    let keep = if t.open0 > back { t.open0 - back } else { 0u64 }
+    keep = std.num.min(keep, t.vad_done / FR)
+    if keep <= t.base { return }
+    let n = std.num.min(keep - t.base, std.num.min(t.vf.len(), t.audio.len() / FR))
+    // moving the rest down costs its length: do it a few seconds at a time
+    if n < 100 { return }
+    t.audio = t.audio.slice(n * FR, t.audio.len())
+    t.vf = t.vf.slice(n, t.vf.len())
+    t.base += n
+}
+
+/// Frames [a, b) as a decoding hears them: leading silence cut to 1 s, long pauses to 1.6 s, 0.8 s of
+/// silence after. Also the original frame of each kept one.
+priv fn Transcriber.squeeze(t: Transcriber, a: u64, b: u64, tail: bool) -> (Vec<f32>, Vec<u64>) {
+    let n = b - a
+    let first = n
+    for i in 0u64..n { if t.voiced_at(a + i) { first = i; break } }
+    let keep: Vec<u64> = []
+    let i: u64 = 0
+    while i < n {
+        if t.voiced_at(a + i) {
+            keep.push(a + i)
+            i += 1
+            continue
+        }
+        let j = i
+        while j < n && !t.voiced_at(a + j) { j += 1 }
+        let lead = i < first
+        for k in i..j {
+            let ok = if lead { j - k <= 25 } else { j - i <= 40 || k - i < 20 || j - k <= 20 }
+            if ok || (j == n && k - i < 20) { keep.push(a + k) }
+        }
+        i = j
+    }
+    let x = Vec.with_capacity<f32>(keep.len() * FR + TAIL_SAMPLES)
+    for f in keep {
+        let o = (f - t.base) * FR
+        for s in o..o + FR { x.push(t.audio[s]) }
+    }
+    if tail { for _ in 0u64..TAIL_SAMPLES { x.push(0.0f32) } }
+    (x, keep)
+}
+
+priv fn token_time(w: Word) -> f32 { w.start + WORD_LEAD }
+
+priv fn cut_between(a: Word, b: Word) -> u64 {
+    std.f32.floor((a.end + token_time(b)) / 2.0f32 / 0.04f32 + 0.5f32).to_u64()
+}
+
+/// Token frames of a squeezed decoding back on the recording's timeline, as words from `open0` on.
+priv fn Transcriber.words_of(t: Transcriber, m: Model, toks: [Token], map: [u64]) -> Vec<Word> {
+    if map.is_empty() { return [] }
+    let real: Vec<Token> = []
+    for tk in toks {
+        let f = map[std.num.min(tk.frame.to_u64(), map.len() - 1)]
+        real.push(Token { id: tk.id, frame: f.to_u32(), logp: tk.logp })
+    }
+    let from = t.open0.to_f32() * 0.04f32 - 0.02f32
+    let out: Vec<Word> = []
+    for w in tokens_to_words(m.pieces.view_of(), real.view_of(), 0.0) {
+        if w.end >= from && (t.open0 == 0 || token_time(w) >= from) { out.push(w.clone()) }
+    }
+    out
+}
+
+/// Times to show. A model writes a word about 0.3 s after its sound and says nothing about where it began, so a
+/// word ends that much before its last token and begins where the one before ended, without the silence at
+/// both ends. Words a short gap apart touch.
+priv fn Transcriber.set_times(mut t: Transcriber, mut ws: Vec<Word>) {
+    let at: Vec<(u64, u64)> = []
+    for w in ws {
+        let first = frame_of(token_time(w) - LAG)
+        let a = std.num.max(first, t.said_to)
+        let b = std.num.max(frame_of(w.end + 0.04f32 - LAG), a + 1)
+        while b - a > 1 && !t.voiced_at(a) { a += 1 }
+        while b - a > 1 && !t.voiced_at(b - 1) { b -= 1 }
+        at.push((a, b))
+        t.said_to = b
+    }
+    for i in 1u64..at.len() { if at[i].0 - at[i - 1].1 <= 3 { at[i - 1].1 = at[i].0 } }
+    for i in 0u64..ws.len() {
+        ws[i].start = at[i].0.to_f32() * 0.04f32
+        ws[i].end = at[i].1.to_f32() * 0.04f32
+    }
+}
+
+priv fn frame_of(sec: f32) -> u64 { if sec > 0.0f32 { std.f32.round(sec / 0.04f32).to_u64() } else { 0 } }
+
+priv fn longest_pause(ws: [Word]) -> u64 {
+    let best = if ws.len() >= 2 { ws.len() - 2 } else { 0u64 }
+    let gap = 0.0f32
+    for j in 0u64..ws.len() {
+        if j + 1 >= ws.len() { break }
+        let d = token_time(ws[j + 1]) - ws[j].end
+        if d > gap { gap = d; best = j }
+    }
+    best
+}
+
+priv fn without_trailing_mark(w: str, own: str) -> str {
+    let s = w.clone()
+    while has_last_char_in(s, own) {
+        let at = s.len() - 1
+        while at > 0 && s.byte(at) & 192 == 128 { at -= 1 }
+        s = s[0..at].clone()
+    }
+    while s.ends_with(",") || s.ends_with(";") || s.ends_with(":") || s.ends_with("-") {
+        s = s[0..s.len() - 1].clone()
+    }
+    s
+}
+
+/// Decodes a piece in one language. Also returns how sure the model is of its words.
+priv fn Transcriber.read_in(t: Transcriber, r: Recognizer, tongue: u64, x: [f32], map: [u64]) -> (Vec<Word>, f32) needs { Blas } {
+    let g = r.tongues[tongue]
+    let m = r.packs[g.pack]
+    let (enc, te) = m.encode_audio(x, g.lang)
+    let toks = m.search(enc.view_of(), te, g.lang, t.beam)
+    let ws = t.words_of(m, toks.view_of(), map)
+    // The TDT models lose nothing this way. Beam search on the others sometimes prefers to write nothing for a stretch it did hear.
+    // Greedy cannot skip that way: when it wrote clearly more, its text is the right one.
+    if t.beam > 1 && m.dur.is_none() {
+        let gt = m.search(enc.view_of(), te, g.lang, 1)
+        let gw = t.words_of(m, gt.view_of(), map)
+        if gw.len() >= ws.len() + 2 { return (gw, confidence(gt.view_of())) }
+    }
+    let sure = if ws.is_empty() { confidence([]) } else { confidence(toks.view_of()) }
+    (ws, sure)
+}
+
+/// Decodes frames [a, b) in the language they are spoken in, and makes that the current one.
+priv fn Transcriber.read(mut t: Transcriber, r: Recognizer, a: u64, b: u64) -> Vec<Word> needs { Blas } {
+    let (x, map) = t.squeeze(a, b, true)
+    let odds = r.language_odds(x.view_of())
+    if odds.is_empty() { return t.read_in(r, t.cur, x.view_of(), map.view_of()).0 }
+    let likely = largest(odds.view_of())
+    let (first, sure) = t.read_in(r, likely, x.view_of(), map.view_of())
+    if sure > SURE {
+        t.cur = likely
+        return first
+    }
+    let texts: Vec<Vec<Word>> = [first]
+    let all: Vec<Reading> = [Reading { tongue: likely, confidence: sure, odds: odds[likely] }]
+    for k in 0u64..r.tongues.len() {
+        if k == likely { continue }
+        let (ws, conf) = t.read_in(r, k, x.view_of(), map.view_of())
+        texts.push(ws)
+        all.push(Reading { tongue: k, confidence: conf, odds: odds[k] })
+    }
+    let best = best_reading(all.view_of(), t.cur)
+    if !texts[best].is_empty() { t.cur = all[best].tongue }
+    texts[best].clone()
+}
+
+priv fn Transcriber.voiced_between(t: Transcriber, a: u64, b: u64) -> u64 {
+    let n: u64 = 0
+    for f in a..b { if t.voiced_at(f) { n += 1 } }
+    n
+}
+
+/// Over a long piece the models sometimes write nothing for a whole sentence they do write when they hear
+/// it by itself. Where a second of speech has no words, decodes that stretch again on its own.
+priv fn Transcriber.fill_holes(mut t: Transcriber, r: Recognizer, move ws: Vec<Word>, a: u64, b: u64) -> Vec<Word> needs { Blas } {
+    let out: Vec<Word> = []
+    let from = std.num.max(a, t.open0)
+    let spoken = t.cur
+    for i in 0u64..ws.len() + 1 {
+        let to = if i < ws.len() { std.num.min(b, (std.f32.max(ws[i].start, 0.0f32) / 0.04f32).to_u64()) } else { b }
+        if to > from && t.voiced_between(from, to) >= HOLE {
+            // the pause next to the hole belongs to it; the word before may still sound at its start
+            for w in t.read(r, from, to) { if token_time(w) >= from.to_f32() * 0.04f32 { out.push(w.clone()) } }
+        }
+        if i < ws.len() {
+            out.push(ws[i].clone())
+            from = std.num.max(from, std.num.min(b, (ws[i].end / 0.04f32).to_u64() + 1))
+        }
+    }
+    if !ws.is_empty() { t.cur = spoken }
+    out
+}
+
+/// Where the language changes inside [first, b): a pause of half a second with another language after it than
+/// before. Without one: `.None`.
+priv fn Transcriber.language_change(t: Transcriber, r: Recognizer, first: u64, b: u64) -> Option<u64> needs { Blas } {
+    if r.tongues.len() < 2 { return .None }
+    let before = r.tongues.len()
+    let i = first
+    while i < b {
+        // a run of speech, up to the next pause
+        let end = i
+        let quiet: u64 = 0
+        while end < b && quiet < BREATH {
+            quiet = if t.voiced_at(end) { 0u64 } else { quiet + 1 }
+            end += 1
+        }
+        if t.voiced_between(i, end) >= 20 {
+            let (x, _) = t.squeeze(i, end, true)
+            let odds = r.language_odds(x.view_of())
+            if odds.is_empty() { return .None }
+            let k = largest(odds.view_of())
+            if before < odds.len() && k != before && odds[k] > 1.5f32 * odds[before] { return .Some(i) }
+            before = k
+        }
+        i = end
+        while i < b && !t.voiced_at(i) { i += 1 }
+    }
+    .None
+}
+
+/// The next finished sentence, or `.None` until more audio is pushed (after `finish`: until the end).
+pub fn Transcriber.next(mut t: Transcriber, r: Recognizer, vad: Vad) -> Option<SegmentResult> needs { Blas } {
+    loop {
+        // the current language's model decides where the sentence ends
+        let g = r.tongues[t.cur]
+        let m = r.packs[g.pack]
+        let n = t.total()
+        let first = n
+        let i = t.open0
+        while i < n {
+            t.hear(m, vad, i + 250)
+            let end = t.base + t.vf.len()
+            for f in i..end { if t.voiced_at(f) { first = f; break } }
+            if first < n { break }
+            i = end
+        }
+        if first >= n {
+            if !t.eof && t.ctx == 0 {
+                t.open0 = n
+                t.asked_to = 0
+                t.drop_old()
+            }
+            return .None
+        }
+
+        let cap_end = first + CAP
+        t.hear(m, vad, cap_end + PAUSE + LOOKAHEAD)
+        let b = first
+        let quiet: u64 = 0
+        let turn_over = false
+        let seam = false
+        while b < n && b < cap_end && quiet < LONG {
+            quiet = if t.voiced_at(b) { 0u64 } else { quiet + 1 }
+            b += 1
+            if quiet == SEAM {
+                // only a seam when speech follows before the pause is long enough to end the sentence
+                t.hear(m, vad, b + LONG - SEAM)
+                let resumes = false
+                for f in b..std.num.min(b + LONG - SEAM, n) { if t.voiced_at(f) { resumes = true } }
+                if resumes { seam = true; break }
+                if !t.eof && b + LONG - SEAM > n { return .None }
+            }
+            if quiet == PAUSE && m.has_head() {
+                if !t.eof && b + PAUSE + LOOKAHEAD > n { return .None }
+                let still = true
+                for f in b..std.num.min(b + PAUSE, n) { if t.voiced_at(f) { still = false } }
+                if b > t.asked_to && still {
+                    t.asked_to = b
+                    let from = std.num.max(t.open0, if b > 750 { b - 750 } else { 0u64 })
+                    let (x, _) = t.squeeze(from, b, false)
+                    let (enc, te) = m.encode_audio(x.view_of(), g.lang)
+                    if te > 0 && (m.eou_prob(enc.view_of(), te, g.lang) ?? 0.0f32) > 0.5f32 {
+                        b = std.num.min(b + PAUSE, n)
+                        turn_over = true
+                        break
+                    }
+                }
+            }
+        }
+        let end = turn_over || quiet >= LONG
+        if !t.eof && ((!end && !seam && b < cap_end) || b + LOOKAHEAD > n) { return .None }
+        if t.language_change(r, first, b) is .Some(at) {
+            // at the pause before it, leaving some silence to both sides
+            b = std.num.max(first + 1, at - 3)
+            end = true
+        }
+        let full = !end && !seam && b >= cap_end && (b < n || !t.eof)
+
+        let a = std.num.max(t.base, if t.open0 > t.ctx { t.open0 - t.ctx } else { 0u64 })
+        let ws = t.read(r, a, b)
+        ws = t.fill_holes(r, move ws, a, b)
+        let said = r.tongues[t.cur]
+        let marks = r.packs[said.pack].langs[said.lang]
+
+        let keep = ws.len()
+        let next = b
+        let ctx: u64 = 0
+        if full && ws.len() >= 2 {
+            let at = ws.len()
+            let j = ws.len() - 1
+            while j > 0 {
+                j -= 1
+                if is_sentence_end(ws[j].text, marks.ends) { at = j; break }
+            }
+            if at < ws.len() { ctx = LOOKAHEAD } else { at = longest_pause(ws.view_of()); ctx = MAX_CTX }
+            keep = at + 1
+            next = cut_between(ws[at], ws[at + 1])
+        } else if end && !ws.is_empty() {
+            let l = ws.len() - 1
+            if !is_sentence_end(ws[l].text, marks.ends) {
+                let closed = without_trailing_mark(ws[l].text, marks.trim)
+                closed.push(marks.full_stop)
+                ws[l].text = move closed
+            }
+        }
+        if ws.len() > keep { ws.truncate(keep) }
+
+        let was_ended = t.ended
+        t.open0 = std.num.max(next, t.open0 + 1)
+        t.ctx = ctx
+        t.asked_to = 0
+        if ws.is_empty() {
+            t.drop_old()
+            continue
+        }
+        let last = ws.len() - 1
+        if was_ended { ws[0].text = cap_first(ws[0].text) }
+        t.ended = is_sentence_end(ws[last].text, marks.ends)
+        t.set_times(mut ws)
+        t.drop_old()
+        return .Some(SegmentResult { language: said.code.clone(), text: words_to_text(ws.view_of()), start: ws[0].start, end: ws[last].end, words: ws })
+    }
+}
+
+/// What the unfinished sentence says so far (greedy, full context). Costs one pass over up to 20 s.
+pub fn Transcriber.partial(mut t: Transcriber, r: Recognizer, vad: Vad) -> str needs { Blas } {
+    let n = t.total()
+    t.hear(r.packs[r.tongues[t.cur].pack], vad, n)
+    let heard: u64 = 0
+    for f in t.open0..n { if t.voiced_at(f) { heard += 1 } }
+    if heard < 5 { return "" }
+    let a = std.num.max(t.base, if t.open0 > t.ctx { t.open0 - t.ctx } else { 0u64 })
+    let (x, map) = t.squeeze(a, n, true)
+    // Live text runs one model, the likely language's. The finished sentence gets the full comparison.
+    let k = t.cur
+    let odds = r.language_odds(x.view_of())
+    if !odds.is_empty() {
+        let likely = largest(odds.view_of())
+        if odds[likely] > 3.0f32 * odds[k] { k = likely }
+    }
+    let g = r.tongues[k]
+    let m = r.packs[g.pack]
+    let toks = m.full(x.view_of(), g.lang, 1)
+    let ws = t.words_of(m, toks.view_of(), map.view_of())
+    if ws.is_empty() { return "" }
+    if t.ended { ws[0].text = cap_first(ws[0].text) }
+    words_to_text(ws.view_of())
+}
+
+/// Seconds of audio not yet part of a finished sentence.
+pub fn Transcriber.open_seconds(t: Transcriber) -> f64 {
+    let n = t.total()
+    if n > t.open0 { (n - t.open0).to_f64() * 0.04 } else { 0.0 }
+}
+
+/// Transcribes a WAV file. Also returns its length in seconds. `first`: see `Transcriber.new`.
+pub fn transcribe_wav(r: Recognizer, vad: Vad, path: str, first: u64, beam: u64) -> (Vec<SegmentResult>, f64) needs { std.sys.Fs, Blas } fails { ModelError } {
+    let t = Transcriber.new(first, beam)
+    let out: Vec<SegmentResult> = []
+    let n: u64 = 0
+    let wav = WavReader.open(path)?
+    loop {
+        match (try wav.next()) {
+            .Ok(pcm) => {
+                if pcm.is_empty() { break }
+                n += pcm.len()
+                t.push(pcm.view_of())
+            }
+            .Err(e) => {
+                WavReader.close(move wav)
+                fail e
+            }
+        }
+        while t.next(r, vad) is .Some(s) { out.push(s) }
+    }
+    WavReader.close(move wav)
+    t.finish()
+    while t.next(r, vad) is .Some(s) { out.push(s) }
+    (out, n.to_f64() / SAMPLE_RATE.to_f64())
+}
+
+/// The speech in a WAV file, up to 30 s of it, for language detection.
+pub fn speech_in_wav(vad: Vad, path: str) -> SpeechProbe needs { std.sys.Fs, Blas } fails { ModelError } {
+    let p = SpeechProbe.new()
+    let wav = WavReader.open(path)?
+    while p.seconds() < 30.0 {
+        match (try wav.next()) {
+            .Ok(pcm) => {
+                if pcm.is_empty() { break }
+                p.push(vad, pcm.view_of())
+            }
+            .Err(e) => {
+                WavReader.close(move wav)
+                fail e
+            }
+        }
+    }
+    WavReader.close(move wav)
+    p
+}
+
+/// Collects the speech in a recording for language detection, which only listens to the first 30 s it is given.
+pub struct SpeechProbe {
+    vst: VadState
+    on: bool
+    rest: Vec<f32>
+    pub speech: Vec<f32>
+}
+
+pub fn SpeechProbe.new() -> SpeechProbe { SpeechProbe { vst: VadState.new(), on: false, rest: [], speech: [] } }
+pub fn SpeechProbe.seconds(p: SpeechProbe) -> f64 { p.speech.len().to_f64() / 16000.0 }
+
+pub fn SpeechProbe.push(mut p: SpeechProbe, vad: Vad, pcm: [f32]) needs { Blas } {
+    if p.speech.len() >= 30 * SAMPLE_RATE { return }
+    for v in pcm { p.rest.push(v) }
+    let at: u64 = 0
+    while at + VAD_CHUNK <= p.rest.len() && p.speech.len() < 30 * SAMPLE_RATE {
+        let pr = vad.chunk(mut p.vst, p.rest.view_of()[at..at + VAD_CHUNK])
+        p.on = pr > 0.5f32 || (p.on && pr > 0.35f32)
+        if p.on { for s in at..at + VAD_CHUNK { p.speech.push(p.rest[s]) } }
+        at += VAD_CHUNK
+    }
+    p.rest = p.rest.slice(at, p.rest.len())
+}

@@ -1,0 +1,376 @@
+namespace tinyasr
+
+// Minimal ONNX protobuf parser + Silero VAD v5/v6 (16 kHz branch) + Energy VAD fallback.
+// Silero VAD: STFT 256/128 -> magnitude (129) -> 4x Conv1d(k=3) + ReLU -> LSTM(128) -> ReLU -> Linear -> sigmoid.
+
+pub const VAD_CHUNK: u64 = 512
+priv const VAD_CTX: u64 = 64
+priv const VAD_H: u64 = 128
+
+priv struct VadConv {
+    pub w: Vec<f32> // out x (in * 3)
+    pub b: Vec<f32>
+    pub out_ch: u64
+    pub in_ch: u64
+    pub stride: u64
+}
+
+pub struct Vad {
+    pub has_model: bool
+    basis: Vec<f32> // 258 x 256
+    convs: Vec<VadConv>
+    w_ih: Vec<f32>  // 512 x 128
+    w_hh: Vec<f32>  // 512 x 128
+    b_lstm: Vec<f32>
+    out_w: Vec<f32> // 128
+    out_b: f32
+}
+
+pub struct VadState {
+    pub h: Vec<f32>
+    pub c: Vec<f32>
+    pub ctx: Vec<f32>
+}
+
+pub fn VadState.new() -> VadState {
+    VadState {
+        h: Vec.filled<f32>(VAD_H, 0.0f32)
+        c: Vec.filled<f32>(VAD_H, 0.0f32)
+        ctx: Vec.filled<f32>(VAD_CTX, 0.0f32)
+    }
+}
+
+pub fn Vad.energy_fallback() -> Vad {
+    Vad {
+        has_model: false
+        basis: []
+        convs: []
+        w_ih: []
+        w_hh: []
+        b_lstm: []
+        out_w: []
+        out_b: 0.0f32
+    }
+}
+
+// ---- Minimal Protobuf Reader for ONNX TensorProto ----
+
+priv fn pb_varint(b: [u8], mut p: u64) -> Option<u64> {
+    let v: u64 = 0
+    let shift: u64 = 0
+    while shift < 64 {
+        if p >= b.len() { return .None }
+        let c = b[p]
+        p += 1
+        v |= (c & 127).to_u64() << shift
+        if (c & 128) == 0 { return .Some(v) }
+        shift += 7
+    }
+    .None
+}
+
+priv fn pb_skip(b: [u8], mut p: u64, wire: u64) -> bool {
+    if wire == 0 {
+        return pb_varint(b, mut p).is_some()
+    } else if wire == 1 {
+        if p + 8 > b.len() { return false }
+        p += 8
+        return true
+    } else if wire == 2 {
+        let .Some(n) = pb_varint(b, mut p) else { return false }
+        if n > b.len() - p { return false }
+        p += n
+        return true
+    } else if wire == 5 {
+        if p + 4 > b.len() { return false }
+        p += 4
+        return true
+    }
+    false
+}
+
+priv fn pb_parse_tensor(b: [u8]) -> Option<(str, Vec<f32>)> {
+    let p: u64 = 0
+    let ty: u64 = 0
+    let name = ""
+    let raw_start: u64 = 0
+    let raw_end: u64 = 0
+    let floats: Vec<f32> = []
+    while p < b.len() {
+        let .Some(key) = pb_varint(b, mut p) else { return .None }
+        let field = key >> 3
+        let wire = key & 7
+        if field == 2 && wire == 0 {
+            let .Some(v) = pb_varint(b, mut p) else { return .None }
+            ty = v
+        } else if field == 4 && wire == 5 {
+            if p + 4 > b.len() { return .None }
+            let u = b[p].to_u32() | (b[p + 1].to_u32() << 8) | (b[p + 2].to_u32() << 16) | (b[p + 3].to_u32() << 24)
+            floats.push(std.f32.from_bits(u))
+            p += 4
+        } else if field == 4 && wire == 2 {
+            let .Some(n) = pb_varint(b, mut p) else { return .None }
+            if n > b.len() - p { return .None }
+            let i: u64 = 0
+            while i + 4 <= n {
+                let q = p + i
+                let u = b[q].to_u32() | (b[q + 1].to_u32() << 8) | (b[q + 2].to_u32() << 16) | (b[q + 3].to_u32() << 24)
+                floats.push(std.f32.from_bits(u))
+                i += 4
+            }
+            p += n
+        } else if field == 8 && wire == 2 {
+            let .Some(n) = pb_varint(b, mut p) else { return .None }
+            if n > b.len() - p { return .None }
+            name = std.text.from_utf8_lossy(b[p..p + n])
+            p += n
+        } else if field == 9 && wire == 2 {
+            let .Some(n) = pb_varint(b, mut p) else { return .None }
+            if n > b.len() - p { return .None }
+            raw_start = p
+            raw_end = p + n
+            p += n
+        } else {
+            if !pb_skip(b, mut p, wire) { return .None }
+        }
+    }
+    if ty == 1 && raw_end > raw_start {
+        let count = (raw_end - raw_start) / 4
+        let out = Vec.with_capacity<f32>(count)
+        for i in 0u64..count {
+            let q = raw_start + i * 4
+            let u = b[q].to_u32() | (b[q + 1].to_u32() << 8) | (b[q + 2].to_u32() << 16) | (b[q + 3].to_u32() << 24)
+            out.push(std.f32.from_bits(u))
+        }
+        return .Some((name, out))
+    }
+    if ty == 1 && !floats.is_empty() {
+        return .Some((name, floats))
+    }
+    .None
+}
+
+priv fn pb_parse_graph(b: [u8], mut out: Map<str, Vec<f32>>, depth: u64) {
+    if depth > 8 { return }
+    let p: u64 = 0
+    while p < b.len() {
+        let .Some(key) = pb_varint(b, mut p) else { return }
+        let field = key >> 3
+        let wire = key & 7
+        if field == 5 && wire == 2 {
+            let .Some(n) = pb_varint(b, mut p) else { return }
+            if n > b.len() - p { return }
+            if pb_parse_tensor(b[p..p + n]) is .Some((name, vals)) {
+                if !name.is_empty() { out.insert(move name, move vals) }
+            }
+            p += n
+        } else if field == 1 && wire == 2 {
+            let .Some(n) = pb_varint(b, mut p) else { return }
+            if n > b.len() - p { return }
+            pb_parse_node(b[p..p + n], mut out, depth)
+            p += n
+        } else {
+            if !pb_skip(b, mut p, wire) { return }
+        }
+    }
+}
+
+priv fn pb_parse_node(b: [u8], mut out: Map<str, Vec<f32>>, depth: u64) {
+    let p: u64 = 0
+    let op = ""
+    let output_name = ""
+    let const_vals: Vec<f32> = []
+    let has_const = false
+    while p < b.len() {
+        let .Some(key) = pb_varint(b, mut p) else { return }
+        let field = key >> 3
+        let wire = key & 7
+        if field == 2 && wire == 2 {
+            let .Some(n) = pb_varint(b, mut p) else { return }
+            if n > b.len() - p { return }
+            if output_name.is_empty() {
+                output_name = std.text.from_utf8_lossy(b[p..p + n])
+            }
+            p += n
+        } else if field == 4 && wire == 2 {
+            let .Some(n) = pb_varint(b, mut p) else { return }
+            if n > b.len() - p { return }
+            op = std.text.from_utf8_lossy(b[p..p + n])
+            p += n
+        } else if field == 5 && wire == 2 {
+            let .Some(n) = pb_varint(b, mut p) else { return }
+            if n > b.len() - p { return }
+            let ab = b[p..p + n]
+            let ap: u64 = 0
+            while ap < ab.len() {
+                let .Some(ak) = pb_varint(ab, mut ap) else { break }
+                let af = ak >> 3
+                let aw = ak & 7
+                if af == 5 && aw == 2 {
+                    let .Some(an) = pb_varint(ab, mut ap) else { break }
+                    if an > ab.len() - ap { break }
+                    {
+                        if pb_parse_tensor(ab[ap..ap + an]) is .Some((_, vals)) {
+                            const_vals = move vals
+                            has_const = true
+                        }
+                    }
+                    ap += an
+                } else if af == 6 && aw == 2 {
+                    let .Some(an) = pb_varint(ab, mut ap) else { break }
+                    if an > ab.len() - ap { break }
+                    {
+                        pb_parse_graph(ab[ap..ap + an], mut out, depth + 1)
+                    }
+                    ap += an
+                } else {
+                    if !pb_skip(ab, mut ap, aw) { break }
+                }
+            }
+            p += n
+        } else {
+            if !pb_skip(b, mut p, wire) { return }
+        }
+    }
+    if op == "Constant" && has_const && !output_name.is_empty() {
+        out.insert(move output_name, move const_vals)
+    }
+}
+
+pub fn Vad.from_onnx(b: [u8]) -> Vad fails { ModelError } {
+    let tensors = Map.new<str, Vec<f32>>()
+    let p: u64 = 0
+    while p < b.len() {
+        let .Some(key) = pb_varint(b, mut p) else { break }
+        let field = key >> 3
+        let wire = key & 7
+        if field == 7 && wire == 2 {
+            let .Some(n) = pb_varint(b, mut p) else { break }
+            if n > b.len() - p { break }
+            pb_parse_graph(b[p..p + n], mut tensors, 0)
+            p += n
+        } else {
+            if !pb_skip(b, mut p, wire) { break }
+        }
+    }
+    let pfx = if tensors.contains("16k/stft.forward_basis_buffer") {
+        "16k/"
+    } else {
+        "If_0_then_branch__Inline_0__"
+    }
+    let basis = vad_weight(tensors, "${pfx}stft.forward_basis_buffer", 258 * 256)?
+    let specs: [(u64, u64, u64); 4] = [(129, 128, 1), (128, 64, 2), (64, 64, 2), (64, 128, 1)]
+    let convs: Vec<VadConv> = []
+    for i in 0u64..4 {
+        let (cin, cout, stride) = specs[i]
+        convs.push(VadConv {
+            w: vad_weight(tensors, "${pfx}encoder.$i.reparam_conv.weight", cout * cin * 3)?
+            b: vad_weight(tensors, "${pfx}encoder.$i.reparam_conv.bias", cout)?
+            out_ch: cout, in_ch: cin, stride,
+        })
+    }
+    let h: u64 = 128
+    let w_ih = vad_weight(tensors, "${pfx}decoder.rnn.weight_ih", 4 * h * h)?
+    let w_hh = vad_weight(tensors, "${pfx}decoder.rnn.weight_hh", 4 * h * h)?
+    let bi = vad_weight(tensors, "${pfx}decoder.rnn.bias_ih", 4 * h)?
+    let bh = vad_weight(tensors, "${pfx}decoder.rnn.bias_hh", 4 * h)?
+    let b_lstm = Vec.with_capacity<f32>(bi.len())
+    for i in 0u64..bi.len() { b_lstm.push(bi[i] + bh[i]) }
+    let out_w = vad_weight(tensors, "${pfx}decoder.decoder.2.weight", h)?
+    let out_bv = vad_weight(tensors, "${pfx}decoder.decoder.2.bias", 1)?
+    Vad { has_model: true, basis, convs, w_ih, w_hh, b_lstm, out_w, out_b: out_bv[0] }
+}
+
+/// A weight of exactly `n` values.
+priv fn vad_weight(tensors: Map<str, Vec<f32>>, name: str, n: u64) -> Vec<f32> fails { ModelError } {
+    let .Some(v) = tensors.lookup(name) else { fail ModelError { msg: "silero_vad.onnx: '$name' is missing" } }
+    if v.len() != n { fail ModelError { msg: "silero_vad.onnx: '$name' has an unexpected size" } }
+    v
+}
+
+priv fn vad_im2col(x: [f32], frames: u64, ch: u64, out_frames: u64, stride: u64) -> Vec<f32> {
+    let col = Vec.filled<f32>(out_frames * ch * 3, 0.0f32)
+    for t in 0u64..out_frames {
+        let row_off = t * ch * 3
+        for j in 0u64..3 {
+            let src = (t * stride + j).to_i64() - 1
+            if src < 0 || src.to_u64() >= frames { continue }
+            let s_off = src.to_u64() * ch
+            for i in 0u64..ch {
+                col[row_off + i * 3 + j] = x[s_off + i]
+            }
+        }
+    }
+    col
+}
+
+/// Speech probability [0, 1] for the next 512 samples (32 ms at 16 kHz).
+pub fn Vad.chunk(vad: Vad, mut st: VadState, x: [f32]) -> f32 needs { Blas } {
+    if !vad.has_model {
+        let e = 0.0f32
+        for v in x { e += v * v }
+        let rms = std.f32.sqrt(e / std.num.max(1u64, x.len()).to_f32())
+        return if rms > 0.012f32 { 0.85f32 } else if rms > 0.005f32 { 0.45f32 } else { 0.05f32 }
+    }
+    let n = VAD_CTX + VAD_CHUNK
+    let a = Vec.filled<f32>(n + 64, 0.0f32)
+    for i in 0u64..VAD_CTX { a[i] = st.ctx[i] }
+    for i in 0u64..VAD_CHUNK { a[VAD_CTX + i] = x[i] }
+    for i in 0u64..64 { a[n + i] = a[n - 2 - i] }
+    for i in 0u64..VAD_CTX { st.ctx[i] = x[VAD_CHUNK - VAD_CTX + i] }
+
+    let t = (a.len() - 256) / 128 + 1
+    let frames = Vec.filled<f32>(t * 256, 0.0f32)
+    for i in 0u64..t {
+        for j in 0u64..256 { frames[i * 256 + j] = a[i * 128 + j] }
+    }
+    let spec = gemm_nt(frames.view_of(), vad.basis.view_of(), t, 258, 256)
+    let h = Vec.with_capacity<f32>(t * 129)
+    for i in 0u64..t {
+        let off = i * 258
+        for k in 0u64..129 {
+            let r = spec[off + k]
+            let im = spec[off + 129 + k]
+            h.push(std.f32.sqrt(r * r + im * im))
+        }
+    }
+    let cur_t = t
+    let cur_ch: u64 = 129
+    for ci in 0u64..vad.convs.len() {
+        let c = vad.convs[ci]
+        let out_t = (cur_t - 1) / c.stride + 1
+        let col = vad_im2col(h.view_of(), cur_t, cur_ch, out_t, c.stride)
+        let y = gemm_nt(col.view_of(), c.w.view_of(), out_t, c.out_ch, cur_ch * 3)
+        for ft in 0u64..out_t {
+            let off = ft * c.out_ch
+            for o in 0u64..c.out_ch {
+                let v = y[off + o] + c.b[o]
+                y[off + o] = if v > 0.0f32 { v } else { 0.0f32 }
+            }
+        }
+        h = move y
+        cur_t = out_t
+        cur_ch = c.out_ch
+    }
+
+    let gi = gemm_nt(h.view_of()[0..VAD_H], vad.w_ih.view_of(), 1, 4 * VAD_H, VAD_H)
+    let gh = gemm_nt(st.h.view_of(), vad.w_hh.view_of(), 1, 4 * VAD_H, VAD_H)
+    for j in 0u64..VAD_H {
+        let g0 = gi[j] + gh[j] + vad.b_lstm[j]
+        let g1 = gi[VAD_H + j] + gh[VAD_H + j] + vad.b_lstm[VAD_H + j]
+        let g2 = gi[2 * VAD_H + j] + gh[2 * VAD_H + j] + vad.b_lstm[2 * VAD_H + j]
+        let g3 = gi[3 * VAD_H + j] + gh[3 * VAD_H + j] + vad.b_lstm[3 * VAD_H + j]
+        let ig = sigmoid(g0)
+        let fg = sigmoid(g1)
+        let cg = std.f32.tanh(g2)
+        let og = sigmoid(g3)
+        st.c[j] = fg * st.c[j] + ig * cg
+        st.h[j] = og * std.f32.tanh(st.c[j])
+    }
+    let z = vad.out_b
+    for j in 0u64..VAD_H {
+        let hv = if st.h[j] > 0.0f32 { st.h[j] } else { 0.0f32 }
+        z += hv * vad.out_w[j]
+    }
+    sigmoid(z)
+}

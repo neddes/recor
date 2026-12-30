@@ -1,0 +1,1290 @@
+namespace recor
+
+// Recording: microphone ("Me", AudioQueue) and system audio ("Other", ScreenCaptureKit) at 16 kHz mono.
+//
+// Every recording has a tape of its own (`Tape`), and three things work on it without waiting for each other:
+// - the audio callbacks put samples on the tape, at the place their timestamps say;
+// - the writer moves the tape to disk four times a second (see recordings.blood) and keeps an eye on the
+//   sources: one that falls silent is opened again;
+// - the transcriber reads the files, keeps finished sentences and shows the current one.
+// Stop only ends the first two. The transcriber then reaches the end of the files on its own, off the main
+// thread, and saves the note. After a crash it does the same from the files at the next launch.
+//
+// Audio is only ever removed when its transcript is in the note or the user deletes the note.
+
+pub struct AudioRingState {
+    pub recording: bool = false
+    pub waiting: bool = false        // for the microphone permission dialog
+    pub recording_id: str = ""
+    pub tape: u64 = 0                // of the recording above
+    pub writing: Vec<str> = []       // recordings whose audio isn't all on disk yet
+    pub active_note_id: str = ""
+    pub start_ns: u64 = 0
+    pub elapsed_sec: u32 = 0
+    pub mic_state: str = "off"       // off, starting, on, stalled, denied, error
+    pub sys_state: str = "off"
+    pub waveform: Vec<f32> = []
+    pub partials: Vec<str> = ["", ""] // the unfinished sentence of each side
+    pub watched_until: u64 = 0       // someone sees the live text until then (monotonic ns)
+    pub live_lines: Vec<TranscriptLine> = []
+    pub status_label: str = "Ready"
+    pub language: str = "auto"
+    pub asked_language: str = ""     // for this recording only; "" uses the setting
+    pub jobs: Vec<str> = []          // recordings being transcribed, the running one included
+    pub last_error: str = ""
+}
+
+priv fn audio_box() -> u64 needs { macui.AppKit } {
+    let have = macui.global(c"rcAudioBox")
+    if have != 0 { return have }
+    let init = AudioRingState { waveform: Vec.filled<f32>(24, 0.08f32) }
+    let made = std.hot.box_new_shared(init)
+    macui.set_global_word(c"rcAudioBox", made)
+    made
+}
+
+pub fn audio_snapshot() -> AudioRingState needs { macui.AppKit } {
+    let b = audio_box()
+    loop {
+        let got = std.hot.try_with_box<AudioRingState, AudioRingState>(b) { s => s.clone() }
+        if got is .Some(st) { return st }
+    }
+}
+
+pub fn edit_audio(f: (mut AudioRingState) -> () from { f }) needs { macui.AppKit } {
+    let b = audio_box()
+    loop {
+        let done = std.hot.try_with_box_mut<AudioRingState, bool>(b) { s =>
+            f(mut s)
+            true
+        }
+        if done is .Some(_) { return }
+    }
+}
+
+pub fn AudioRingState.seconds(st: AudioRingState) -> u32 {
+    if !st.recording || st.start_ns == 0 { return st.elapsed_sec }
+    let now = std.perf.now_ns()
+    if now > st.start_ns { ((now - st.start_ns) / 1000000000u64).to_u32() } else { 0 }
+}
+
+/// Who is speaking now and what they said so far, or two empty strings.
+pub fn AudioRingState.speaking(st: AudioRingState) -> (str, str) {
+    for ch in 0u64..st.partials.len() {
+        if !st.partials[ch].is_empty() { return (speaker_name(ch), st.partials[ch].clone()) }
+    }
+    ("", "")
+}
+
+/// Keeps the live text fresh for the next `ms`.
+pub fn watch_live_text(ms: u64) needs { macui.AppKit } {
+    let to = std.perf.now_ns() + ms * 1000000
+    edit_audio() { st => st.watched_until = std.num.max(st.watched_until, to) }
+}
+
+/// Whether finished recordings are still being transcribed.
+pub fn AudioRingState.finalizing(st: AudioRingState) -> bool {
+    for j in st.jobs { if !st.recording || j != st.recording_id { return true } }
+    false
+}
+
+pub fn nap(ms: i64) needs { macui.AppKit } {
+    let sem = macui.AppKit.semaphore(0)
+    let _ = macui.AppKit.semaphore_wait(sem, macui.AppKit.dispatch_time(0, ms * 1000000))
+    macui.AppKit.release(sem)
+}
+
+pub fn in_background(invoke: u64, context: u64) needs { macui.AppKit } {
+    macui.AppKit.dispatch_async(macui.AppKit.dispatch_queue(25, 0), macui.block(invoke, context))
+}
+
+// ---- The tape ----
+
+pub struct Tape {
+    pub id: str
+    pub feed: bool = false           // samples come from test files
+    pub start_ns: u64 = 0
+    pub stopping_ns: u64 = 0         // when Stop was pressed; 0 while recording
+    pub closed: bool = false         // the writer took the last of it
+    pub mic: Vec<f32> = []           // not on disk yet
+    pub sys: Vec<f32> = []
+    pub count: [u64; 2] = [0, 0]     // samples so far, silence filled in for gaps included
+    pub heard_ns: [u64; 2] = [0, 0]  // when a source last delivered
+    pub tried_ns: [u64; 2] = [0, 0]  // when it was last opened
+    pub tries: [u64; 2] = [0, 0]     // in a row without a sample
+    pub over: [bool; 2] = [true, true] // nothing more will come from it
+    pub queue: u64 = 0               // the microphone's AudioQueue
+    pub stream: u64 = 0              // the SCStream and its sink, retained
+    pub sink: u64 = 0
+}
+
+priv fn edit_tape(h: u64, f: (mut Tape) -> () from { f }) {
+    if h == 0 { return }
+    loop {
+        let done = std.hot.try_with_box_mut<Tape, bool>(h) { t =>
+            f(mut t)
+            true
+        }
+        if done is .Some(_) { return }
+    }
+}
+
+/// Whether something is so on a tape; `none` without one.
+priv fn tape_is(h: u64, none: bool, f: (Tape) -> bool from { f }) -> bool {
+    let out = none
+    edit_tape(h) { t => out = f(t) }
+    out
+}
+
+/// How many zero samples a channel needs before samples captured `elapsed_ns` after the start, when it has
+/// `have` already. Channels start at different moments and can drop out (a new headset, a permission
+/// dialog); without this their times drift.
+pub fn gap_samples(elapsed_ns: u64, have: u64) -> u64 {
+    let want = elapsed_ns / 1000 * 16 / 1000
+    if want > have + 3200 { want - have } else { 0 }
+}
+
+priv fn push_waveform(mut s: AudioRingState, samples: [f32]) {
+    if samples.is_empty() { return }
+    let sum = 0.0f32
+    let step = std.num.max(1u64, samples.len() / 128)
+    let cnt: u64 = 0
+    let i: u64 = 0
+    while i < samples.len() {
+        let v = samples[i]
+        sum += v * v
+        cnt += 1
+        i += step
+    }
+    let rms = std.f32.sqrt(sum / std.num.max(1u64, cnt).to_f32())
+    let amp = std.f32.clamp(rms * 7.5f32, 0.08f32, 1.0f32)
+    if s.waveform.len() < 24 { s.waveform = Vec.filled<f32>(24, 0.08f32) }
+    for j in 0u64..23 { s.waveform[j] = s.waveform[j + 1] }
+    s.waveform[23] = amp
+}
+
+/// Puts samples on a tape. `at_ns` is when the first of them was captured, 0 when that isn't known. Late
+/// delivery doesn't matter: only a hole in the capture times becomes silence.
+priv fn take_samples(h: u64, ch: u64, at_ns: u64, pcm: [f32]) needs { macui.AppKit } {
+    if pcm.is_empty() { return }
+    let now = std.perf.now_ns()
+    let long = pcm.len() * 62500
+    let at = if at_ns == 0 || at_ns > now { if now > long { now - long } else { 0u64 } } else { at_ns }
+    let id = ""
+    edit_tape(h) { t =>
+        if !t.closed {
+            let gap = gap_samples(if at > t.start_ns { at - t.start_ns } else { 0u64 }, t.count[ch])
+            if ch == REC_MIC {
+                for _ in 0u64..gap { t.mic.push(0.0f32) }
+                for v in pcm { t.mic.push(v) }
+            } else {
+                for _ in 0u64..gap { t.sys.push(0.0f32) }
+                for v in pcm { t.sys.push(v) }
+            }
+            t.count[ch] += gap + pcm.len()
+            t.heard_ns[ch] = now
+            t.tries[ch] = 0
+            id = t.id.clone()
+        }
+    }
+    if id.is_empty() { return }
+    edit_audio() { s =>
+        if s.recording && s.recording_id == id {
+            push_waveform(mut s, pcm)
+            let was = if ch == REC_MIC { s.mic_state != "on" } else { s.sys_state != "on" }
+            if was {
+                if ch == REC_MIC { s.mic_state = "on" } else { s.sys_state = "on" }
+                if s.last_error.starts_with(source_name(ch)) { s.last_error = "" }
+            }
+        }
+    }
+}
+
+priv fn source_name(ch: u64) -> str { if ch == REC_MIC { "The microphone" } else { "System audio" } }
+
+/// Says that a source of the running recording stopped working.
+priv fn source_failed(h: u64, ch: u64, state: str, why: str) needs { macui.AppKit } {
+    let id = ""
+    edit_tape(h) { t => if t.stopping_ns == 0 { id = t.id.clone() } }
+    if id.is_empty() { return }
+    let news = false
+    edit_audio() { s =>
+        if s.recording && s.recording_id == id {
+            let was = if ch == REC_MIC { s.mic_state.clone() } else { s.sys_state.clone() }
+            news = was != state && (was == "on" || was == "starting")
+            if ch == REC_MIC { s.mic_state = state.clone() } else { s.sys_state = state.clone() }
+            s.last_error = "${source_name(ch)} $why"
+        }
+    }
+    if news { macui.notify(if ch == REC_MIC { "No microphone" } else { "No system audio" }) }
+}
+
+// ---- Microphone ----
+
+/// Nanoseconds on the clock of `std.perf.now_ns` for a mach_absolute_time value.
+priv fn host_ns(ticks: u64) -> u64 needs { RecorSys } {
+    let base: [u32; 2] = [0, 0]
+    if RecorSys.timebase(mut base) != 0 || base[1] == 0 { return 0 }
+    // in two parts: ticks * 125 would overflow after a few hundred days of uptime
+    let (n, d) = (base[0].to_u64(), base[1].to_u64())
+    ticks / d * n + ticks % d * n / d
+}
+
+/// AudioToolbox AudioQueue callback for 16 kHz mono float32 microphone audio; `h` is the tape.
+/// AudioQueueBuffer on arm64: mAudioData (ptr) at 8, mAudioDataByteSize (u32) at 16.
+/// AudioTimeStamp: mHostTime (u64) at 8, mFlags (u32) at 56, of which 2 says the host time is valid.
+@c_fn("rc_mic_cb")
+pub fn rc_mic_cb(h: u64, aq: u64, buf: u64, start_time: u64, num_pkts: u32, pkt_descs: u64) {
+    provide { macui.AppKit, RecorSys } {
+        let ptr_word: [u64; 1] = [0]
+        let sz_word: [u32; 1] = [0]
+        let _ = RecorSys.peek_u64(mut ptr_word, buf + 8, 8)
+        let _ = RecorSys.peek_u32(mut sz_word, buf + 16, 4)
+        let at: u64 = 0
+        if start_time != 0 {
+            let host: [u64; 1] = [0]
+            let flags: [u32; 1] = [0]
+            let _ = RecorSys.peek_u64(mut host, start_time + 8, 8)
+            let _ = RecorSys.peek_u32(mut flags, start_time + 56, 4)
+            if flags[0] & 2 != 0 { at = host_ns(host[0]) }
+        }
+        let n_floats = sz_word[0].to_u64() / 4
+        if ptr_word[0] != 0 && n_floats > 0 && n_floats <= 65536 {
+            let pcm = Vec.filled<f32>(n_floats, 0.0f32)
+            let _ = RecorSys.peek_f32(mut pcm.items.slice_mut(0, n_floats), ptr_word[0], n_floats * 4)
+            take_samples(h, REC_MIC, at, pcm.view_of())
+        }
+        let going = tape_is(h, false) { t => t.stopping_ns == 0 && t.queue == aq }
+        if going {
+            // when this fails the buffers run dry, and the writer opens the microphone again
+            let _ = RecorSys.aq_enqueue_buf(aq, buf, 0, 0)
+        }
+    }
+}
+
+priv fn start_mic_queue(h: u64) -> bool needs { RecorSys } {
+    let fmt = AudioStreamBasicDescription {}
+    let aq: u64 = 0
+    let err = RecorSys.aq_new_input(fmt, RecorSys.mic_cb().raw(), h, 0, 0, 0, mut aq)
+    if err != 0 || aq == 0 { return false }
+    edit_tape(h) { t => t.queue = aq }
+    let ready: u64 = 0
+    for _ in 0u64..3 {
+        let buf: u64 = 0
+        if RecorSys.aq_alloc_buf(aq, 12800, mut buf) == 0 && buf != 0 && RecorSys.aq_enqueue_buf(aq, buf, 0, 0) == 0 { ready += 1 }
+    }
+    if ready == 3 && RecorSys.aq_start(aq, 0) == 0 { return true }
+    edit_tape(h) { t => t.queue = 0 }
+    let _ = RecorSys.aq_dispose(aq, 1)
+    false
+}
+
+/// Opens the microphone, opens it again, or after Stop closes it. Audio hardware can take its time, so this
+/// happens on a queue of its own, one step after the other.
+@c_fn("rc_mic_work")
+pub fn rc_mic_work(b: u64) {
+    provide { macui.AppKit, RecorSys } {
+        let h = macui.msg(macui.captured(b), c"longValue")
+        let had: u64 = 0
+        edit_tape(h) { t => had = t.queue }
+        if had != 0 {
+            // hands over what it still has, then stops
+            let _ = RecorSys.aq_stop(had, 1)
+            edit_tape(h) { t => t.queue = 0 }
+            let _ = RecorSys.aq_dispose(had, 1)
+        }
+        let stopping = tape_is(h, true) { t => t.stopping_ns != 0 }
+        if stopping {
+            edit_tape(h) { t => t.over[REC_MIC] = true }
+        } else if !start_mic_queue(h) {
+            source_failed(h, REC_MIC, "error", "didn't start. Trying again…")
+        }
+    }
+}
+
+// ---- System audio ----
+
+priv fn capture_queue() -> u64 needs { macui.AppKit, RecorSys } { serial_queue_named(c"rcCaptureQueue") }
+
+/// A dispatch queue that runs one thing at a time, made on the main thread at launch.
+priv fn serial_queue_named(key: std.ffi.CStr) -> u64 needs { macui.AppKit, RecorSys } {
+    let q = macui.global(key)
+    if q == 0 {
+        q = RecorSys.serial_queue(key, 0)
+        macui.set_global_word(key, q)
+    }
+    q
+}
+
+/// When a sample buffer was captured, on the clock of `std.perf.now_ns`; 0 when it doesn't say.
+/// CMSampleTimingInfo is three CMTimes (duration, presentation, decode) of value i64, timescale i32,
+/// flags u32 (1 = valid) and epoch i64.
+priv fn sample_ns(sample_buf: u64) -> u64 needs { RecorSys } {
+    let info: [u64; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if RecorSys.cm_sample_timing(sample_buf, 1, mut info, 0) != 0 { return 0 }
+    let scale = info[4] & 4294967295u64
+    if (info[4] >> 32) & 1 == 0 || scale == 0 || info[3] > 9223372036854775807u64 { return 0 }
+    info[3] / scale * 1000000000 + info[3] % scale * 1000000000 / scale
+}
+
+/// ScreenCaptureKit SCStreamOutput callback for 16 kHz mono float32 system audio.
+@c_fn("rc_sc_sample")
+pub fn rc_sc_sample(this: u64, cmd: u64, stream: u64, sample_buf: u64, out_type: u64) {
+    // SCStreamOutputTypeAudio == 1
+    if out_type != 1 || sample_buf == 0 { return }
+    provide { macui.AppKit, RecorSys } {
+        let bbuf = RecorSys.cm_sample_get_data_buf(sample_buf)
+        if bbuf == 0 { return }
+        let len = RecorSys.cm_block_get_len(bbuf)
+        if len < 4 || len > 262144 { return }
+        let raw = Vec.filled<u8>(len, 0)
+        if RecorSys.cm_block_copy_bytes(bbuf, 0, len, mut raw.items.slice_mut(0, len)) != 0 { return }
+        let n_floats = len / 4
+        let pcm = Vec.with_capacity<f32>(n_floats)
+        for i in 0u64..n_floats {
+            let q = i * 4
+            let u = raw[q].to_u32() | (raw[q + 1].to_u32() << 8) | (raw[q + 2].to_u32() << 16) | (raw[q + 3].to_u32() << 24)
+            pcm.push(std.f32.from_bits(u))
+        }
+        take_samples(macui.prop(this, c"rcTape"), REC_SYS, sample_ns(sample_buf), pcm.view_of())
+    }
+}
+
+/// NSError's text and code, or 0 and `other` without one.
+priv fn error_text(error: u64, other: str) -> (str, i64) needs { macui.AppKit } {
+    if error == 0 { return (other.clone(), 0) }
+    (macui.text_of(macui.msg(error, c"localizedDescription")), macui.AppKit.i0(error, macui.sel(c"code")).to_i64())
+}
+
+/// Opens system audio, opens it again, or after Stop closes it.
+@c_fn("rc_sys_work")
+pub fn rc_sys_work(b: u64) {
+    provide { macui.AppKit, RecorSys } {
+        let pool = macui.AppKit.pool_push()
+        defer macui.AppKit.pool_pop(pool)
+        let num = macui.captured(b)
+        let h = macui.msg(num, c"longValue")
+        let had: (u64, u64) = (0, 0)
+        let stopping = true
+        edit_tape(h) { t =>
+            had = (t.stream, t.sink)
+            t.stream = 0
+            t.sink = 0
+            stopping = t.stopping_ns != 0
+        }
+        if had.0 != 0 {
+            // the block keeps them until the capture has really ended
+            let held = macui.array([num, had.0, had.1])
+            macui.call1(had.0, c"stopCaptureWithCompletionHandler:", macui.block(RecorSys.sc_halted_cb().raw(), held))
+            macui.AppKit.release(had.0)
+            macui.AppKit.release(had.1)
+        } else if stopping {
+            edit_tape(h) { t => t.over[REC_SYS] = true }
+        }
+        if !stopping {
+            macui.call1(
+                macui.cls(c"SCShareableContent"), c"getShareableContentWithCompletionHandler:",
+                macui.block(RecorSys.sc_content_cb().raw(), num),
+            )
+        }
+    }
+}
+
+/// The capture ended. What it delivered may still wait in the sample queue, so go through that first.
+@c_fn("rc_sc_halted")
+pub fn rc_sc_halted(b: u64, error: u64) {
+    provide { macui.AppKit, RecorSys } {
+        macui.AppKit.dispatch_async(serial_queue_named(c"rcSampleQueue"), macui.block(RecorSys.sc_over_cb().raw(), macui.captured(b)))
+    }
+}
+
+@c_fn("rc_sc_over")
+pub fn rc_sc_over(b: u64) {
+    provide { macui.AppKit } {
+        let h = macui.msg(macui.at(macui.captured(b), 0), c"longValue")
+        edit_tape(h) { t => if t.stopping_ns != 0 { t.over[REC_SYS] = true } }
+    }
+}
+
+@c_fn("rc_sc_content")
+pub fn rc_sc_content(b: u64, content: u64, error: u64) {
+    provide { macui.AppKit, RecorSys } {
+        let num = macui.captured(b)
+        let disp = if content == 0 { 0 } else { macui.first(macui.msg(content, c"displays")) }
+        if disp == 0 {
+            source_failed(macui.msg(num, c"longValue"), REC_SYS, "error", "didn't start: ${error_text(error, "no display to capture").0}")
+            return
+        }
+        // Built on the queue that also stops it, so Stop can't come in between.
+        macui.AppKit.dispatch_async(capture_queue(), macui.block(RecorSys.sc_build_cb().raw(), macui.array([num, disp])))
+    }
+}
+
+@c_fn("rc_sc_build")
+pub fn rc_sc_build(b: u64) {
+    provide { macui.AppKit, RecorSys } {
+        let pool = macui.AppKit.pool_push()
+        defer macui.AppKit.pool_pop(pool)
+        let num = macui.at(macui.captured(b), 0)
+        let disp = macui.at(macui.captured(b), 1)
+        let h = macui.msg(num, c"longValue")
+        let unwanted = tape_is(h, true) { t => t.stopping_ns != 0 || t.stream != 0 }
+        if unwanted { return }
+        let filter = macui.AppKit.autorelease(macui.msg2(
+            macui.alloc(c"SCContentFilter"), c"initWithDisplay:excludingWindows:", disp, macui.new(c"NSArray"),
+        ))
+        let cfg = macui.new(c"SCStreamConfiguration")
+        macui.call1(cfg, c"setWidth:", 2)
+        macui.call1(cfg, c"setHeight:", 2)
+        macui.call1(cfg, c"setCapturesAudio:", 1)
+        macui.call1(cfg, c"setExcludesCurrentProcessAudio:", 1)
+        macui.call1(cfg, c"setSampleRate:", 16000)
+        macui.call1(cfg, c"setChannelCount:", 1)
+
+        let sink = macui.new(c"RecorAudioSink")
+        macui.set_word(sink, c"rcTape", h)
+        let stream = macui.AppKit.autorelease(macui.msg3(
+            macui.alloc(c"SCStream"), c"initWithFilter:configuration:delegate:", filter, cfg, sink,
+        ))
+        // Samples must arrive in order, so their queue is serial.
+        if stream == 0 || !macui.AppKit.b4(stream, macui.sel(c"addStreamOutput:type:sampleHandlerQueue:error:"), sink, 1, serial_queue_named(c"rcSampleQueue"), 0) {
+            source_failed(h, REC_SYS, "error", "didn't start: no sound output")
+            return
+        }
+        let _ = macui.AppKit.retain(stream)
+        let _ = macui.AppKit.retain(sink)
+        edit_tape(h) { t => t.stream = stream; t.sink = sink }
+        macui.call1(stream, c"startCaptureWithCompletionHandler:", macui.block(RecorSys.sc_started_cb().raw(), num))
+    }
+}
+
+@c_fn("rc_sc_started")
+pub fn rc_sc_started(b: u64, error: u64) {
+    provide { macui.AppKit } {
+        if error != 0 { source_failed(macui.msg(macui.captured(b), c"longValue"), REC_SYS, "error", "didn't start: ${error_text(error, "").0}") }
+    }
+}
+
+@c_fn("rc_sc_stopped")
+pub fn rc_sc_stopped(this: u64, cmd: u64, stream: u64, error: u64) {
+    provide { macui.AppKit } {
+        let h = macui.prop(this, c"rcTape")
+        // an old stream that ends after it was replaced has nothing to say
+        let old = tape_is(h, true) { t => t.stream != stream }
+        if old { return }
+        let (why, code) = error_text(error, "it ended")
+        // SCStreamErrorUserStopped: stopped in macOS's own menu. Then it stays off.
+        if code == -3817 { edit_tape(h) { t => t.over[REC_SYS] = true } }
+        source_failed(h, REC_SYS, if code == -3817 { "off" } else { "error" }, "stopped: $why")
+    }
+}
+
+// ---- Permissions ----
+
+/// AVAuthorizationStatus for the microphone: 0 not asked yet, 1 restricted, 2 denied, 3 allowed.
+priv fn mic_permission() -> u64 needs { macui.AppKit } {
+    macui.msg1(macui.cls(c"AVCaptureDevice"), c"authorizationStatusForMediaType:", macui.lit(c"soun"))
+}
+
+pub fn mic_permission_word() -> str needs { macui.AppKit } {
+    match mic_permission() {
+        3 => "allowed"
+        0 => "not asked"
+        _ => "denied"
+    }
+}
+
+@c_fn("rc_mic_answer")
+pub fn rc_mic_answer(b: u64, granted: bool) {
+    provide { macui.AppKit, RecorSys } { macui.on_main(RecorSys.mic_answered_cb().raw(), 0) }
+}
+
+@c_fn("rc_mic_answered")
+pub fn rc_mic_answered(b: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys, tinyasr.Blas } {
+            let id = audio_snapshot().active_note_id
+            edit_audio() { s => s.waiting = false }
+            start_recording(id, audio_snapshot().asked_language)
+            refresh_workspace()
+        }
+    }
+}
+
+// ---- Start and stop (main thread) ----
+
+pub fn start_failed(why: str) needs { macui.AppKit } {
+    edit_audio() { s =>
+        s.waiting = false
+        s.last_error = why.clone()
+        s.status_label = why.clone()
+    }
+    macui.notify("Can't record")
+}
+
+/// Starts recording into a note. With no answer yet on the microphone permission it asks, and starts once
+/// there is one. `lang` applies to this recording only; "" uses the setting. `mic_state`, `sys_state` and `last_error` say what is being captured.
+pub fn start_recording(note_id: str, lang: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, macui.AppKit, RecorSys } {
+    let cur = audio_snapshot()
+    if cur.recording || cur.waiting { return }
+    let s = load_settings()
+    let home = recor_home()
+    if !(read_note(home, note_id) is .Found(_)) {
+        start_failed("Can't write to ${notes_dir(home)}")
+        return
+    }
+    let from_files = !(std.sys.Env.var("RECOR_FEED_MIC") ?? "").is_empty()
+
+    let mic = "off"
+    let sys = "off"
+    if from_files {
+        mic = "starting"
+        sys = "starting"
+    } else {
+        if s.capture_microphone {
+            let p = mic_permission()
+            if p == 0 {
+                edit_audio() { st =>
+                    st.waiting = true
+                    st.active_note_id = note_id.clone()
+                    st.asked_language = lang.clone()
+                    st.status_label = "Waiting for microphone permission…"
+                }
+                macui.call(macui.app(), c"activate")
+                macui.call2(
+                    macui.cls(c"AVCaptureDevice"), c"requestAccessForMediaType:completionHandler:",
+                    macui.lit(c"soun"), macui.block(RecorSys.mic_answer_cb().raw(), 0),
+                )
+                return
+            }
+            mic = if p == 3 { "starting" } else { "denied" }
+        }
+        if s.capture_system_audio {
+            if RecorSys.can_capture_screen() {
+                sys = "starting"
+            } else {
+                sys = "denied"
+                let _ = RecorSys.ask_capture_screen()
+            }
+        }
+    }
+    if mic != "starting" && sys != "starting" {
+        start_failed("No access to the microphone or system audio. Allow Recor in System Settings → Privacy & Security.")
+        return
+    }
+
+    let spoken = if lang.is_empty() { s.language.clone() } else { lang.clone() }
+    let started = now_iso()
+    let id = new_recording_id()
+    // under the lock, so an import that turns out silent can't take the note away just now
+    let made = with_notes_lock(home) {
+        read_note(home, note_id) is .Found(_) && claim_recording(home, id)
+            && save_recording(home, Recording { id: id.clone(), note_id: note_id.clone(), language: spoken.clone(), started_at: started.clone() })
+    }
+    if !made {
+        start_failed("Can't write to ${recordings_dir(home)}")
+        return
+    }
+
+    let now = std.perf.now_ns()
+    let h = std.hot.box_new_shared(Tape {
+        id: id.clone(), feed: from_files, start_ns: now, tried_ns: [now, now], over: [mic != "starting", sys != "starting"],
+    })
+    edit_audio() { st =>
+        st.recording = true
+        st.recording_id = id.clone()
+        st.tape = h
+        st.writing.push(id.clone())
+        st.active_note_id = note_id.clone()
+        st.start_ns = now
+        st.elapsed_sec = 0
+        st.mic_state = mic.clone()
+        st.sys_state = sys.clone()
+        st.partials = ["", ""]
+        st.live_lines = []
+        st.language = spoken.clone()
+        st.jobs.push(id.clone())
+        st.last_error = ""
+        st.status_label = "Listening…"
+    }
+
+    let num = macui.boxed_int(h)
+    if from_files {
+        in_background(RecorSys.feed_cb().raw(), num)
+    } else {
+        // made here, on the main thread, before other threads ask for them
+        let _ = serial_queue_named(c"rcSampleQueue")
+        if mic == "starting" { macui.AppKit.dispatch_async(capture_queue(), macui.block(RecorSys.mic_work_cb().raw(), num)) }
+        if sys == "starting" { macui.AppKit.dispatch_async(capture_queue(), macui.block(RecorSys.sys_work_cb().raw(), num)) }
+    }
+    in_background(RecorSys.writer_cb().raw(), num)
+    in_background(RecorSys.transcribe_cb().raw(), macui.ns(id))
+
+    // Stopping while the call goes on shouldn't bring the "meeting detected" prompt back.
+    dismiss_current_call()
+    show_live_pill(false)
+    macui.notify(if mic == "denied" { "No microphone" } else if sys == "denied" { "Microphone only" } else { "Recording" })
+}
+
+/// Ends the capture and returns at once. The transcript is saved to the note when it is ready.
+pub fn stop_recording() needs { macui.AppKit, RecorSys } {
+    let snap = audio_snapshot()
+    if !snap.recording { return }
+    let feed = false
+    edit_tape(snap.tape) { t =>
+        t.stopping_ns = std.perf.now_ns()
+        if t.feed { t.over = [true, true] }
+        feed = t.feed
+    }
+    if !feed {
+        let num = macui.boxed_int(snap.tape)
+        macui.AppKit.dispatch_async(capture_queue(), macui.block(RecorSys.mic_work_cb().raw(), num))
+        macui.AppKit.dispatch_async(capture_queue(), macui.block(RecorSys.sys_work_cb().raw(), num))
+    }
+    edit_audio() { st =>
+        st.elapsed_sec = st.seconds()
+        st.recording = false
+        st.tape = 0
+        st.mic_state = "off"
+        st.sys_state = "off"
+        st.partials = ["", ""]
+        st.status_label = if st.jobs.is_empty() { "Ready" } else { "Finishing the transcript…" }
+        st.waveform = Vec.filled<f32>(24, 0.08f32)
+        if st.last_error.starts_with(source_name(REC_MIC)) || st.last_error.starts_with(source_name(REC_SYS)) { st.last_error = "" }
+    }
+    hide_live_pill()
+    macui.notify("Transcribing")
+    macui.on_main(RecorSys.show_transcript_cb().raw(), macui.ns(snap.active_note_id))
+}
+
+/// On quit: stops, then waits until the last audio is on disk. The next launch transcribes the rest. False
+/// when some of it can't be written.
+pub fn stop_for_quit() -> bool needs { macui.AppKit, RecorSys } {
+    stop_recording()
+    for _ in 0u64..250 { if audio_snapshot().writing.is_empty() { return true }; nap(20) }
+    false
+}
+
+// ---- Writer ----
+
+priv const NO_ROOM: str = "Can't write the recording to disk. Free up space: it keeps trying."
+
+/// Moves a tape to disk until the recording has stopped and all of it is written, however long that takes:
+/// what doesn't fit stays in memory.
+@c_fn("rc_writer")
+pub fn rc_writer(b: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys } {
+            let num = macui.captured(b)
+            let h = macui.msg(num, c"longValue")
+            let id = ""
+            edit_tape(h) { t => id = t.id.clone() }
+            let home = recor_home()
+            let left: Vec<Vec<f32>> = [[], []]
+            let at: [u64; 2] = [0, 0]
+            let failing = false
+            loop {
+                let pool = macui.AppKit.pool_push()
+                defer macui.AppKit.pool_pop(pool)
+                // The sources get a moment to hand over their last samples; after that the tape is closed.
+                let closed = true
+                edit_tape(h) { t =>
+                    if t.stopping_ns != 0 && ((t.over[0] && t.over[1]) || std.perf.now_ns() > t.stopping_ns + 3000000000) { t.closed = true }
+                    if left[0].is_empty() { left[0] = std.mem.take(mut t.mic) } else { for v in t.mic { left[0].push(v) }; t.mic = [] }
+                    if left[1].is_empty() { left[1] = std.mem.take(mut t.sys) } else { for v in t.sys { left[1].push(v) }; t.sys = [] }
+                    closed = t.closed
+                }
+                let ok = true
+                for ch in 0u64..2 {
+                    if write_channel(home, id, ch, at[ch], left[ch].view_of()) {
+                        at[ch] += left[ch].len()
+                        left[ch] = []
+                    } else {
+                        ok = false
+                    }
+                }
+                if !ok && closed && load_recording(home, id) is .None {
+                    // the user deleted the note, and this with it
+                    if !(std.sys.Fs.exists(recording_dir(home, id)) catch { std.sys.IoError { .. } => true }) { break }
+                }
+                if ok == failing {
+                    failing = !ok
+                    edit_audio() { st =>
+                        if failing { st.last_error = NO_ROOM } else if st.last_error == NO_ROOM { st.last_error = "" }
+                    }
+                    if failing { macui.notify("Disk full?") }
+                }
+                if closed && ok { break }
+                if !closed { mind_sources(h, num) }
+                let ending = tape_is(h, true) { t => t.stopping_ns != 0 }
+                nap(if closed && failing { 2000 } else if ending { 20 } else { 250 })
+            }
+            let _ = seal_channel(home, id, REC_MIC)
+            let _ = seal_channel(home, id, REC_SYS)
+            let _ = seal_recording(home, id)
+            // The transcriber finishes now. If it gave up earlier, it gets another go.
+            let again = false
+            edit_audio() { st =>
+                let rest: Vec<str> = []
+                for w in st.writing { if w != id { rest.push(w.clone()) } }
+                st.writing = move rest
+                if st.last_error == NO_ROOM { st.last_error = "" }
+                if !st.jobs.contains(id) { st.jobs.push(id.clone()); again = true }
+            }
+            if again { in_background(RecorSys.transcribe_cb().raw(), macui.ns(id)) }
+        }
+    }
+}
+
+/// Notices sources that went quiet and opens them again: after a second one that never started, a pulled
+/// headset or a failed capture. Waits longer each time. When nothing at all comes in, the recording stops.
+priv fn mind_sources(h: u64, num: u64) needs { macui.AppKit, RecorSys } {
+    let now = std.perf.now_ns()
+    let quiet: [bool; 2] = [false, false]
+    let again: [bool; 2] = [false, false]
+    let dead = false
+    let feed = true
+    edit_tape(h) { t =>
+        for ch in 0u64..2 {
+            if t.over[ch] || t.stopping_ns != 0 { continue }
+            let since = std.num.max(t.heard_ns[ch], t.start_ns)
+            quiet[ch] = now > since + 4000000000
+            let wait = std.num.min(60000000000u64, 4000000000u64 << std.num.min(t.tries[ch], 4u64))
+            if quiet[ch] && now > t.tried_ns[ch] + wait {
+                again[ch] = true
+                t.tried_ns[ch] = now
+                t.tries[ch] += 1
+            }
+        }
+        let never = t.heard_ns[0] == 0 && t.heard_ns[1] == 0
+        dead = t.stopping_ns == 0 && never && (now > t.start_ns + 12000000000 || (t.over[0] && t.over[1]))
+        feed = t.feed
+    }
+    if dead {
+        macui.on_main(RecorSys.nothing_heard_cb().raw(), num)
+        return
+    }
+    for ch in 0u64..2 {
+        if quiet[ch] {
+            let st = audio_snapshot()
+            let word = if ch == REC_MIC { st.mic_state } else { st.sys_state }
+            if word == "on" || word == "starting" { source_failed(h, ch, "stalled", "delivers no sound. Trying again…") }
+        }
+        if again[ch] && !feed {
+            let work = if ch == REC_MIC { RecorSys.mic_work_cb().raw() } else { RecorSys.sys_work_cb().raw() }
+            macui.AppKit.dispatch_async(capture_queue(), macui.block(work, num))
+        }
+    }
+}
+
+/// Nothing came in from any source: a recording that isn't one shouldn't look like it.
+@c_fn("rc_nothing_heard")
+pub fn rc_nothing_heard(b: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys } {
+            let st = audio_snapshot()
+            if !st.recording || st.tape != macui.msg(macui.captured(b), c"longValue") { return }
+            let why = if st.last_error.is_empty() { "No sound came in." } else { st.last_error.replace(" Trying again…", "") }
+            stop_recording()
+            start_failed("$why The recording was stopped.")
+            refresh_workspace()
+        }
+    }
+}
+
+/// Stands in for the microphone and system audio in tests: plays the WAV files in RECOR_FEED_MIC and
+/// RECOR_FEED_SYS into the recording at normal speed.
+@c_fn("rc_feed")
+pub fn rc_feed(b: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit } {
+            let h = macui.msg(macui.captured(b), c"longValue")
+            let mic = tinyasr.read_wav_16k(std.sys.Env.var("RECOR_FEED_MIC") ?? "") catch { tinyasr.ModelError { .. } => [] }
+            let sys = tinyasr.read_wav_16k(std.sys.Env.var("RECOR_FEED_SYS") ?? "") catch { tinyasr.ModelError { .. } => [] }
+            let t0 = std.perf.now_ns()
+            let at: u64 = 0
+            loop {
+                let stopped = tape_is(h, true) { t => t.stopping_ns != 0 }
+                if stopped { return }
+                let to = (std.perf.now_ns() - t0) / 1000 * 16 / 1000
+                let when = t0 + at * 62500
+                if at < mic.len() { take_samples(h, REC_MIC, when, mic.view_of()[at..std.num.min(to, mic.len())]) }
+                if at < sys.len() { take_samples(h, REC_SYS, when, sys.view_of()[at..std.num.min(to, sys.len())]) }
+                at = to
+                nap(100)
+            }
+        }
+    }
+}
+
+// ---- Transcriber ----
+
+/// Shows the finished sentences so far, and the speaker's unfinished one as over.
+priv fn show_lines(id: str, lines: [TranscriptLine], ch: u64) needs { macui.AppKit, RecorSys } {
+    let merged = merge_lines(lines)
+    edit_audio() { st =>
+        if st.recording && st.recording_id == id {
+            st.live_lines = merged.clone()
+            if !lines.is_empty() { st.language = lines[lines.len() - 1].language.clone() }
+            st.partials[ch] = ""
+        }
+    }
+    macui.on_main(RecorSys.live_refresh_cb().raw(), 0)
+}
+
+priv fn show_partial(id: str, ch: u64, text: str) needs { macui.AppKit, RecorSys } {
+    edit_audio() { st => if st.recording && st.recording_id == id { st.partials[ch] = text.clone() } }
+    macui.on_main(RecorSys.live_refresh_cb().raw(), 0)
+}
+
+pub fn speaker_name(ch: u64) -> str { if ch == REC_MIC { "Me" } else { "Other" } }
+
+/// Voice detection. Every speech model needs it, and downloading one brings it along.
+pub fn load_vad(home: str) -> tinyasr.Vad needs { std.sys.Fs } fails { tinyasr.ModelError } {
+    let path = vad_file_path(home)
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail tinyasr.ModelError { msg: no_model("Voice detection") } }
+    tinyasr.Vad.from_onnx(raw.view_of()) catch {
+        tinyasr.ModelError { .. } => {
+            set_aside(path)
+            fail tinyasr.ModelError { msg: no_model("Voice detection") }
+        }
+    }
+}
+
+priv fn load_lid(home: str) -> tinyasr.LidModel needs { std.sys.Fs } fails { tinyasr.ModelError } {
+    let path = lid_file_path(home)
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail tinyasr.ModelError { msg: no_model("Language detection") } }
+    tinyasr.LidModel.from_bytes(raw.view_of()) catch {
+        tinyasr.ModelError { .. } => {
+            set_aside(path)
+            fail tinyasr.ModelError { msg: no_model("Language detection") }
+        }
+    }
+}
+
+priv fn load_pack(home: str, pack: str) -> tinyasr.Model needs { std.sys.Fs } fails { tinyasr.ModelError } {
+    let path = model_file_path(home, pack)
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail tinyasr.ModelError { msg: no_model("The speech model $pack") } }
+    tinyasr.Model.from_bytes(move raw) catch {
+        tinyasr.ModelError { .. } => {
+            set_aside(path)
+            fail tinyasr.ModelError { msg: no_model("The speech model $pack") }
+        }
+    }
+}
+
+priv fn no_model(what: str) -> str {
+    "$what isn't installed or is damaged. Download a speech model in Settings; recordings are kept and transcribed after that."
+}
+
+/// Moves a damaged model out of the way, so Settings offers it for download again.
+priv fn set_aside(path: str) needs { std.sys.Fs } { let _ = move_file(path, "$path.damaged") }
+
+/// The language spoken in `speech`: one this Mac expects, unless another installed one is near certain.
+pub fn detect_language(home: str, speech: [f32], s: Settings) -> str needs { std.sys.Fs, macui.AppKit, tinyasr.Blas } fails { tinyasr.ModelError } {
+    let lid = load_lid(home)?
+    let have = installed_languages(home)
+    let likely = likely_languages(home, s)
+    choose_language(lid.detect(speech, likely.view_of()), lid.detect(speech, have.view_of()))
+}
+
+/// Languages the user is likely to speak: the ones in settings, else this Mac's languages and region.
+pub fn expected_languages(s: Settings) -> Vec<str> needs { macui.AppKit } {
+    if !s.auto_languages.is_empty() { return s.auto_languages.clone() }
+    let out: Vec<str> = ["en"]
+    let prefs = macui.msg(macui.cls(c"NSLocale"), c"preferredLanguages")
+    for i in 0u64..macui.count(prefs) {
+        for l in languages_of_locale(macui.text_of(macui.at(prefs, i))) {
+            if !out.contains(l) { out.push(l.clone()) }
+        }
+    }
+    out
+}
+
+/// The installed languages Auto chooses from.
+pub fn likely_languages(home: str, s: Settings) -> Vec<str> needs { std.sys.Fs, macui.AppKit } {
+    let have = installed_languages(home)
+    let out: Vec<str> = []
+    for l in expected_languages(s) { if have.contains(l) { out.push(l.clone()) } }
+    if out.is_empty() { have } else { out }
+}
+
+/// What the language controls offer: Auto, the languages this Mac is likely to need, and the one chosen now.
+/// No more than `max`.
+pub fn offered_languages(max: u64) -> Vec<str> needs { std.sys.Env, std.sys.Fs, macui.AppKit } {
+    let s = load_settings()
+    let home = recor_home()
+    let out: Vec<str> = ["auto"]
+    if s.language != "auto" { out.push(s.language.clone()) }
+    for l in likely_languages(home, s) { if !out.contains(l) && out.len() < max { out.push(l.clone()) } }
+    for l in installed_languages(home) { if !out.contains(l) && out.len() < max { out.push(l.clone()) } }
+    // the same place whichever is chosen
+    let sorted: Vec<str> = ["auto"]
+    for l in likely_languages(home, s) { if out.contains(l) { sorted.push(l.clone()) } }
+    for l in installed_languages(home) { if out.contains(l) && !sorted.contains(l) { sorted.push(l.clone()) } }
+    for l in out { if !sorted.contains(l) { sorted.push(l.clone()) } }
+    sorted
+}
+
+/// The languages to transcribe in when `first` is the one it starts with.
+pub fn languages_for(home: str, first: str, auto: bool, s: Settings) -> Vec<str> needs { std.sys.Fs, macui.AppKit } {
+    let out: Vec<str> = [first.clone()]
+    if !auto || !s.mixed_languages { return out }
+    for l in likely_languages(home, s) { if !out.contains(l) { out.push(l.clone()) } }
+    out
+}
+
+/// Loads what is needed to transcribe `langs`, in that order.
+pub fn load_recognizer(home: str, langs: [str]) -> tinyasr.Recognizer needs { std.sys.Fs } fails { tinyasr.ModelError } {
+    let lid: Option<tinyasr.LidModel> = Option.None
+    if langs.len() > 1 {
+        lid = .Some(load_lid(home)?)
+    }
+    let r = tinyasr.Recognizer.new(move lid)
+    for l in langs {
+        let pack = installed_pack(home, l)
+        if !r.has_pack(pack) {
+            let m = load_pack(home, pack)?
+            r.add_pack(pack, move m)
+        }
+        r.add_language(l, pack)?
+    }
+    r
+}
+
+priv struct Outcome {
+    pub lines: Vec<TranscriptLine> = []
+    pub language: str = "en"
+    pub seconds: u32 = 0         // 0 only when there is no sound at all
+    pub error: str = ""
+}
+
+/// Transcribes a recording from its files, following along while they still grow. It only succeeds with
+/// every sample of both sides read.
+priv fn transcribe_recording(home: str, rec: Recording) -> Outcome needs { std.sys.Env, std.sys.Fs, macui.AppKit, RecorSys, tinyasr.Blas } {
+    follow_recording(home, rec) catch {
+        tinyasr.ModelError { msg } => Outcome { error: msg }
+        CannotRead { why } => Outcome { error: "Can't read $why. The audio is kept." }
+    }
+}
+
+priv fn follow_recording(home: str, rec: Recording) -> Outcome needs { std.sys.Env, std.sys.Fs, macui.AppKit, RecorSys, tinyasr.Blas } fails { tinyasr.ModelError, CannotRead } {
+    let id = rec.id
+    let s = load_settings()
+    let vad = load_vad(home)?
+    let fixed = rec.language != "auto"
+    let lang = if fixed { rec.language.clone() } else { "" }
+
+    let probes: Vec<tinyasr.SpeechProbe> = [tinyasr.SpeechProbe.new(), tinyasr.SpeechProbe.new()]
+    let probed: [u64; 2] = [0, 0]
+    let check_at = 3.0
+    let settled = fixed
+
+    let rec_model: Option<tinyasr.Recognizer> = Option.None
+    let ts: Vec<tinyasr.Transcriber> = []
+    let done: [u64; 2] = [0, 0]
+    let lines: Vec<TranscriptLine> = []
+    let heard: [u64; 2] = [0, 0]
+    let partial_at: u64 = 0
+    let shown: u64 = 101
+
+    loop {
+        let pool = macui.AppKit.pool_push()
+        defer macui.AppKit.pool_pop(pool)
+        // read before the file sizes: once it is false, the files are complete
+        let growing = audio_snapshot().writing.contains(id)
+        let size: [u64; 2] = [channel_samples(home, id, REC_MIC)?, channel_samples(home, id, REC_SYS)?]
+
+        if !settled {
+            for ch in 0u64..2 {
+                let pcm = read_channel(home, id, ch, probed[ch], 80000)?
+                probed[ch] += pcm.len()
+                probes[ch].push(vad, pcm.view_of())
+            }
+            let best: u64 = if probes[0].seconds() >= probes[1].seconds() { 0 } else { 1 }
+            let secs = probes[best].seconds()
+            let all_read = !growing && probed[0] >= size[0] && probed[1] >= size[1]
+            if secs >= 29.0 || all_read { settled = true }
+            if secs > 0.2 && (settled || (growing && secs >= check_at)) {
+                let now = detect_language(home, probes[best].speech.view_of(), s)?
+                check_at = if secs < 10.0 { 10.0 } else if secs < 20.0 { 20.0 } else { 29.0 }
+                let known = if s.mixed_languages && rec_model is .Some(r) { r.index_of(now).is_some() } else { false }
+                if now != lang && !known {
+                    // a language it isn't listening for: transcribe it all again from the files
+                    lang = now
+                    rec_model = Option.None
+                    ts = []
+                    lines = []
+                    done = [0, 0]
+                    heard = [0, 0]
+                    edit_audio() { st =>
+                        if st.recording && st.recording_id == id {
+                            st.language = lang.clone()
+                            st.live_lines = []
+                            st.partials = ["", ""]
+                        }
+                    }
+                }
+            }
+            if lang.is_empty() && settled { lang = "en" }
+            // a finished recording settles its language first; a running one shows text as soon as it can
+            if lang.is_empty() || (!settled && !growing) {
+                if growing { nap(150) }
+                continue
+            }
+        }
+
+        if rec_model.is_none() {
+            let langs = languages_for(home, lang, !fixed, s)
+            rec_model = .Some(load_recognizer(home, langs.view_of())?)
+            ts = [tinyasr.Transcriber.new(0, s.beam_width.to_u64()), tinyasr.Transcriber.new(0, s.beam_width.to_u64())]
+        }
+        let .Some(r) = rec_model else { return Outcome { error: "No speech model" } }
+
+        let part = (done[0] + done[1]) * 100 / std.num.max(1u64, size[0] + size[1])
+        if !growing && part != shown {
+            shown = part
+            edit_audio() { st => if !st.recording { st.status_label = if part == 0 { "Transcribing…" } else { "Transcribing… $part%" } } }
+            macui.on_main(RecorSys.live_refresh_cb().raw(), 0)
+        }
+        let got = false
+        for ch in 0u64..2 {
+            let pcm = read_channel(home, id, ch, done[ch], 80000)?
+            if pcm.is_empty() { continue }
+            got = true
+            done[ch] += pcm.len()
+            ts[ch].push(pcm.view_of())
+            let news = false
+            while ts[ch].next(r, vad) is .Some(seg) {
+                lines.push(TranscriptLine { speaker: if rec.source.is_empty() { speaker_name(ch) } else { "" }, text: seg.text.clone(), start_sec: seg.start, end_sec: seg.end, language: seg.language.clone() })
+                news = true
+            }
+            if news && growing { show_lines(id, lines.view_of(), ch) }
+        }
+
+        if growing {
+            let t0 = std.perf.now_ns()
+            let behind = size[0] > done[0] + 32000 || size[1] > done[1] + 32000
+            // The unfinished sentence is decoded from its start every time. Out of view, every 5 s will do.
+            let unseen: u64 = if t0 < audio_snapshot().watched_until { 0 } else { 5000000000 }
+            if t0 >= partial_at + unseen && !behind {
+                for ch in 0u64..2 {
+                    if ts[ch].voiced == heard[ch] { continue }
+                    heard[ch] = ts[ch].voiced
+                    let txt = ts[ch].partial(r, vad)
+                    show_partial(id, ch, txt)
+                }
+                // at most a fifth of the time goes to the unfinished sentence
+                let t1 = std.perf.now_ns()
+                partial_at = t1 + std.num.max(600000000u64, (t1 - t0) * 4)
+            }
+            if !got { nap(150) }
+        } else if !got {
+            for ch in 0u64..2 {
+                ts[ch].finish()
+                while ts[ch].next(r, vad) is .Some(seg) {
+                    lines.push(TranscriptLine { speaker: if rec.source.is_empty() { speaker_name(ch) } else { "" }, text: seg.text.clone(), start_sec: seg.start, end_sec: seg.end, language: seg.language.clone() })
+                }
+            }
+            let spoken = spoken_languages(lines.view_of())
+            let samples = std.num.max(size[0], size[1])
+            let seconds = if samples == 0 { 0u32 } else { std.num.max(1u64, samples / 16000).to_u32() }
+            return Outcome { lines: merge_lines(lines.view_of()), language: if spoken.is_empty() { lang } else { spoken[0].clone() }, seconds }
+        }
+    }
+}
+
+/// Transcribes a recording, puts it in its note and removes the audio, in that order. Returns how it went,
+/// in a word or two; `last_error` and the recording's own record have the reason.
+pub fn finish_recording(id: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, macui.AppKit, RecorSys, tinyasr.Blas } {
+    let home = recor_home()
+    let .Some(rec) = load_recording(home, id) else { return "" }
+    if read_note(home, rec.note_id) is .Found(n) {
+        // an earlier run saved this one and then couldn't put its audio away
+        if has_recording(n, id) { let _ = put_away(home, id); return "" }
+    }
+    let out = transcribe_recording(home, rec)
+    // deleted meanwhile, together with its note
+    if load_recording(home, id) is .None { return "" }
+    if !out.error.is_empty() {
+        not_transcribed(home, id, NoTranscript { state: "failed", why: out.error.clone() })
+        return "Not transcribed"
+    }
+    if out.lines.is_empty() && (out.seconds == 0 || !rec.source.is_empty()) {
+        if rec.source.is_empty() {
+            let _ = discard(home, id)
+        } else {
+            // the user still has the file, and no use for a note without anything in it
+            let _ = drop_import(home, rec, ui_state().active_note_id != rec.note_id)
+            edit_audio() { st => st.last_error = "No speech heard in ${rec.source}" }
+        }
+        return "No speech"
+    }
+    let saved = with_notes_lock(home) { save_transcript(home, rec, out) }
+    if !saved {
+        if load_recording(home, id) is .None { return "" }
+        not_transcribed(home, id, NoTranscript { state: "failed", why: "The note ${rec.note_id} couldn't be read or saved. The audio is kept." })
+        return "Not saved"
+    }
+    edit_audio() { st => if !st.recording { st.last_error = ""; st.status_label = "Saving the audio…" } }
+    macui.on_main(RecorSys.ui_refresh_cb().raw(), 0)
+    if !put_away(home, id) { return "Audio not saved" }
+    if out.lines.is_empty() {
+        edit_audio() { st => if !st.recording { st.last_error = NO_SPEECH.clone() } }
+        return "No speech"
+    }
+    let s = load_settings()
+    if s.auto_enhance_on_stop && !resolve_api_endpoint(s).0.is_empty() {
+        let why = enhance_saved_note(rec.note_id, s, "")
+        if !why.is_empty() { edit_audio() { st => if !st.recording { st.last_error = why.clone() } } }
+    }
+    "Saved"
+}
+
+pub const NO_SPEECH: str = "No speech heard. The audio is kept."
+
+/// Moves the audio of a transcribed recording to where it stays, as one compressed file. Until that has
+/// worked the recording stays as it is, for the next launch to try again.
+priv fn put_away(home: str, id: str) -> bool needs { std.sys.Fs, std.sys.Process, macui.AppKit } {
+    // Also when there is a kept file with this id: an earlier run may have stopped right after it, and this
+    // makes the same one again. A file that is merely there is no proof that this recording is in it.
+    let why = keep_audio(home, id)
+    if !why.is_empty() {
+        // deleted meanwhile: nothing left to keep
+        if load_recording(home, id) is .None { return true }
+        not_transcribed(home, id, NoTranscript { state: "failed", why: "The transcript is saved, but its audio isn't yet: $why. Recor tries again at the next launch." })
+        return false
+    }
+    let _ = discard(home, id)
+    true
+}
+
+priv fn keep_audio(home: str, id: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let _ = std.sys.Fs.make_dir_all(config_dir(home)) catch { std.sys.IoError { .. } => return "can't write to ${config_dir(home)}" }
+    let there = std.sys.Fs.exists(audio_dir(home)) catch { std.sys.IoError { .. } => false }
+    // for the user's eyes only
+    if !there { std.sys.Fs.create_dir_mode(audio_dir(home), 448) catch { std.sys.IoError { .. } => return "can't write to ${config_dir(home)}" } }
+    // made in the recording's own folder, which goes when it is done
+    let base = std.path.join(recording_dir(home, id), "both-${std.perf.now_ns()}")
+    let why = compress_audio(home, id, base)
+    for ext in ["wav", "m4a"] { let _ = macui.try_remove_file("$base.$ext") }
+    why
+}
+
+/// Joins both sides into `base`.wav, makes `base`.m4a of it and moves that to where it stays. The caller
+/// removes what is left of the two.
+priv fn compress_audio(home: str, id: str, base: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let joined = join_channels(home, id, "$base.wav") catch { CannotRead { why } => return "can't read $why" }
+    if !joined { return "no room on disk" }
+    let cmd = std.sys.command("/usr/bin/afconvert")
+    cmd.args = ["-f", "m4af", "-d", "aac", "-b", "48000", "$base.wav", "$base.m4a"]
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    // without the compressed one the plain one will do
+    let ext = if ran is .Some(_) { "m4a" } else { "wav" }
+    let moved = with_notes_lock(home) {
+        // not when the note was deleted meanwhile
+        load_recording(home, id) is .Some(_) && move_file("$base.$ext", std.path.join(audio_dir(home), "$id.$ext"))
+    }
+    if moved { "" } else { "can't write to ${audio_dir(home)}" }
+}
+
+/// Adds a transcript to its note, under the notes lock. A note file that is gone without the user having
+/// deleted the note (that takes the recording along) is made again.
+priv fn save_transcript(home: str, rec: Recording, out: Outcome) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if load_recording(home, rec.id) is .None { return false }
+    let note = match read_note(home, rec.note_id) {
+        .Found(n) => n
+        .Missing => MeetingNote { id: rec.note_id.clone(), title: "Recovered Meeting", created_at: rec.started_at.clone() }
+        .Unreadable => return false
+    }
+    add_recording(mut note, NoteRecording { id: rec.id.clone(), seconds: out.seconds }, out.lines.view_of())
+    if !out.lines.is_empty() { note.language = out.language.clone() }
+    note.updated_at = now_iso()
+    write_note(home, note)
+}
+
+priv fn discard(home: str, id: str) -> bool needs { std.sys.Fs } { with_notes_lock(home) { remove_recording(home, id) } }
+
+priv fn not_transcribed(home: str, id: str, end: NoTranscript) needs { std.sys.Fs, macui.AppKit } {
+    let _ = mark_recording(home, id, end)
+    edit_audio() { st => st.last_error = end.why.clone() }
+}
+
+/// Writes the enhanced version of a saved note and says what went wrong, or "". Can take a while with an AI
+/// endpoint: not on the main thread. When the user's notes, the template or the transcript change meanwhile
+/// it starts over; when the enhanced text itself was changed, that is what stays. A `template` other than
+/// the note's own is saved along with the text it made; "" uses the note's.
+pub fn enhance_saved_note(id: str, s: Settings, template: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    for go in 0u64..3 {
+        let .Some(note) = load_note(id) else { return "The note can't be read" }
+        let was = note.template.clone()
+        if !template.is_empty() { note.template = template.clone() }
+        let text = enhance_note(note, s) catch { AiFailed { why } => return why }
+        let stale = false
+        let edited = false
+        let saved = update_note(id, now_iso()) { n =>
+            edited = n.enhanced_notes != note.enhanced_notes
+            stale = n.user_notes != note.user_notes || n.template != was || n.transcript.len() != note.transcript.len()
+            if !edited && (!stale || go == 2) {
+                n.enhanced_notes = text.clone()
+                if !template.is_empty() { n.template = template.clone() }
+            }
+        }
+        if !saved { return "The note couldn't be saved" }
+        if edited { return "The enhanced notes were changed meanwhile, so they were left alone" }
+        if !stale { return "" }
+    }
+    ""
+}
+
+pub fn drop_job(id: str) needs { macui.AppKit } {
+    edit_audio() { st =>
+        let left: Vec<str> = []
+        for j in st.jobs { if j != id { left.push(j.clone()) } }
+        st.jobs = move left
+        if st.jobs.is_empty() && !st.recording && !st.waiting { st.status_label = "Ready" }
+    }
+}
+
+pub fn run_job(id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, macui.AppKit, RecorSys, tinyasr.Blas } {
+    let word = finish_recording(id)
+    drop_job(id)
+    macui.on_main(RecorSys.ui_refresh_cb().raw(), 0)
+    if !word.is_empty() { macui.notify(word) }
+}
+
+@c_fn("rc_transcribe")
+pub fn rc_transcribe(b: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys, tinyasr.Blas } { run_job(macui.text_of(macui.captured(b))) }
+    }
+}
+
+/// Transcribes recordings an earlier run left behind: after a crash, a quit, or a model that was missing.
+@c_fn("rc_recover")
+pub fn rc_recover(b: u64) {
+    provide { std.sys.Host } {
+        provide { macui.AppKit, RecorSys, tinyasr.Blas } {
+            clear_cut_off_imports(recor_home())
+            for r in list_recordings(recor_home()) {
+                let mine = false
+                edit_audio() { st =>
+                    // one that is still being recorded is finished by its own writer
+                    if !st.writing.contains(r.id) && !st.jobs.contains(r.id) { st.jobs.push(r.id.clone()); mine = true }
+                }
+                if mine { run_job(r.id) }
+            }
+        }
+    }
+}
+
+pub fn recover_recordings() needs { macui.AppKit, RecorSys } { in_background(RecorSys.recover_cb().raw(), 0) }
+
+pub fn install_audio_classes() needs { macui.AppKit, RecorSys } {
+    let sink = macui.class_begin(c"RecorAudioSink", c"NSObject")
+    if sink != 0 {
+        macui.method(sink, c"stream:didOutputSampleBuffer:ofType:", c"v@:@@q", RecorSys.sc_sample_cb().raw())
+        macui.method(sink, c"stream:didStopWithError:", c"v@:@@", RecorSys.sc_stopped_cb().raw())
+        macui.AppKit.register_class(sink)
+    }
+}

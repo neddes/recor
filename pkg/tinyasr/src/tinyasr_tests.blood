@@ -1,0 +1,194 @@
+namespace tinyasr
+
+test "fbank computes 80 mel bins on sine wave" {
+    let fb = Fbank.new()
+    let audio = Vec.with_capacity<f32>(4000)
+    for i in 0u64..4000 {
+        let s = std.f64.sin(2.0 * std.f64.PI * 440.0 * i.to_f64() / 16000.0) * 0.5
+        audio.push(s.to_f32())
+    }
+    let n = fbank_num_frames(audio.len())
+    assert(n == 25)
+    let feats = fb.frames(audio.view_of(), 0, n)
+    assert(feats.len() == n * FBANK_BINS)
+    assert(std.f32.is_finite(feats[0]))
+    assert(std.f32.is_finite(feats[feats.len() - 1]))
+}
+
+test "tzf rejects invalid header" {
+    let bad: Vec<u8> = [65, 66, 67, 68, 0, 0, 0, 0]
+    let ok = true
+    let _ = Tensors.parse(move bad) catch {
+        ModelError { .. } => { ok = false; Tensors { config: Map.new(), text: Map.new(), entries: Map.new(), raw_bytes: [], pieces: [] } }
+    }
+    assert(!ok)
+}
+
+test "8 and 4 bit weights multiply like the floats they stand for" {
+    provide { Blas } {
+        // two rows of three; every row is padded to the group of 4
+        let f = Linear { w: Weight.F32 { data: [1.0f32, -2.0f32, 3.0f32, -1.5f32, 0.5f32, 2.0f32], n: 2, k: 3 }, bias: [0.5f32, -0.5f32] }
+        let i8 = Linear { w: Weight.I8 { raw: [2, 252, 6, 0, 253, 1, 4, 0], scales: [0.5f32, 0.5f32], n: 2, k: 3, group: 4, row_stride: 4 }, bias: [0.5f32, -0.5f32] }
+        // nibbles, low one first, 8 is zero
+        let i4 = Linear { w: Weight.I4 { raw: [74, 142, 149, 140], scales: [0.5f32, 0.5f32], n: 2, k: 3, group: 4, row_stride: 4 }, bias: [0.5f32, -0.5f32] }
+        let x: [f32; 6] = [10.0f32, 20.0f32, -4.0f32, 1.0f32, 0.0f32, 0.0f32]
+        let want: [f32; 4] = [-41.5f32, -13.5f32, 1.5f32, -2.0f32]
+        for y in [f.apply(x, 2), i8.apply(x, 2), i4.apply(x, 2)] {
+            assert(y.len() == 4)
+            for k in 0u64..4 { assert(abs_f32(y[k] - want[k]) < 1e-3f32) }
+        }
+    }
+}
+
+priv fn put(mut b: Vec<u8>, v: u64, n: u64) {
+    for i in 0u64..n { b.push(((v >> (8 * i)) & 255).to_u8()) }
+}
+
+priv fn put_text(mut b: Vec<u8>, s: str) {
+    for c in std.bytes.of_str(s) { b.push(c) }
+}
+
+/// A WAV file with one `fmt ` and one `data` chunk.
+priv fn wav(kind: u64, channels: u64, rate: u64, bits: u64, data: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    put_text(mut b, "RIFF")
+    put(mut b, 36 + data.len(), 4)
+    put_text(mut b, "WAVEfmt ")
+    put(mut b, 16, 4)
+    put(mut b, kind, 2)
+    put(mut b, channels, 2)
+    put(mut b, rate, 4)
+    put(mut b, rate * channels * bits / 8, 4)
+    put(mut b, channels * bits / 8, 2)
+    put(mut b, bits, 2)
+    put_text(mut b, "data")
+    put(mut b, data.len(), 4)
+    for v in data { b.push(v) }
+    b
+}
+
+/// What the reader makes of these bytes, or why it refuses.
+priv fn read_bytes(b: [u8]) -> (Vec<f32>, str) needs { std.sys.Fs } {
+    std.sys.Fs.write("t.wav", b.to_vec()) catch { std.sys.IoError { .. } => return ([], "no room") }
+    match (try read_wav_16k("t.wav")) {
+        .Ok(pcm) => (pcm, "")
+        .Err(ModelError { msg }) => ([], msg)
+    }
+}
+
+test "WAV files of every sample format read the same" {
+    provide { std.sys.MemFs } {
+        let half16: [u8; 4] = [0, 64, 0, 192]                       // 0.5, -0.5
+        let half8: [u8; 2] = [192, 64]
+        let half24: [u8; 6] = [0, 0, 64, 0, 0, 192]
+        let half32: [u8; 8] = [0, 0, 0, 64, 0, 0, 0, 192]
+        let float32: [u8; 8] = [0, 0, 0, 63, 0, 0, 0, 191]
+        let files: Vec<Vec<u8>> = [
+            wav(1, 1, 16000, 16, half16), wav(1, 1, 16000, 8, half8), wav(1, 1, 16000, 24, half24),
+            wav(1, 1, 16000, 32, half32), wav(3, 1, 16000, 32, float32),
+        ]
+        for f in files {
+            let (got, why) = read_bytes(f.view_of())
+            assert(why == "")
+            assert(got.len() == 2)
+            assert(got[0] == 0.5f32 && got[1] == -0.5f32)
+        }
+        // two channels are averaged
+        let (mono, _) = read_bytes(wav(1, 2, 16000, 16, half16).view_of())
+        assert(mono.len() == 1 && mono[0] == 0.0f32)
+    }
+}
+
+test "any sample rate becomes 16 kHz, without seams between the pieces read" {
+    provide { std.sys.MemFs } {
+        for rate in [8000u64, 44100u64, 48000u64] {
+            let pcm: Vec<u8> = []
+            // 2.5 s of a slow ramp: every step between samples must be as small as the ramp's
+            let n = rate * 5 / 2
+            for i in 0u64..n { put(mut pcm, i * 30000 / n, 2) }
+            let (got, why) = read_bytes(wav(1, 1, rate, 16, pcm.view_of()).view_of())
+            assert(why == "")
+            assert(got.len() >= 39999 && got.len() <= 40001)
+            for i in 1u64..got.len() { assert(abs_f32(got[i] - got[i - 1]) < 0.0002f32) }
+        }
+    }
+}
+
+test "files that aren't usable WAV files say why" {
+    provide { std.sys.MemFs } {
+        let four: [u8; 4] = [0, 64, 0, 192]
+        let good = wav(1, 1, 16000, 16, four)
+        let (_, text) = read_bytes(std.bytes.of_str("this is not audio at all").view_of())
+        assert(text == "not a WAV file")
+        let (_, cut) = read_bytes(good.view_of()[0..good.len() - 2])
+        assert(cut == "the WAV file is cut off")
+        let (_, none) = read_bytes(wav(1, 0, 16000, 16, four).view_of())
+        assert(none == "the WAV file's format is damaged")
+        let (_, rate) = read_bytes(wav(1, 1, 0, 16, four).view_of())
+        assert(rate == "the WAV file's format is damaged")
+        let (_, law) = read_bytes(wav(7, 1, 8000, 8, four).view_of())
+        assert(law.contains("isn't supported"))
+        // another program may make a WAV file of these; the damaged ones stay what they are
+        assert(other_format(ModelError { msg: text }) && other_format(ModelError { msg: law }))
+        assert(!other_format(ModelError { msg: cut }) && !other_format(ModelError { msg: none }))
+    }
+}
+
+test "damaged model files are refused, not trusted" {
+    // a tinylid header with no attention heads
+    let lid: Vec<u8> = []
+    put_text(mut lid, "TLID")
+    for v in [1u64, 40u64, 64u64, 0u64, 1u64, 5u64, 128u64] { put(mut lid, v, 4) }
+    assert((try LidModel.from_bytes(lid.view_of())) is .Err(_))
+    // an onnx field that claims to be longer than any file
+    let onnx: [u8; 11] = [58, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1]
+    assert((try Vad.from_onnx(onnx)) is .Err(_))
+    // a tensor with more values than fit in 64 bits
+    let tzf: Vec<u8> = []
+    put_text(mut tzf, "TZF7")
+    for v in [0u64, 0u64, 1u64] { put(mut tzf, v, 4) }
+    put(mut tzf, 1, 2)
+    put_text(mut tzf, "w")
+    put(mut tzf, 0, 1)
+    put(mut tzf, 4, 1)
+    for _ in 0u64..4 { put(mut tzf, 4294967295, 4) }
+    assert((try Tensors.parse(move tzf)) is .Err(_))
+}
+
+test "word assembly merges sentencepiece pieces" {
+    let pieces: [str; 4] = ["<blk>", "▁hello", "▁world", "!"]
+    let toks: [Token; 3] = [
+        Token { id: 1, frame: 10, logp: -0.1f32 },
+        Token { id: 2, frame: 20, logp: -0.1f32 },
+        Token { id: 3, frame: 22, logp: -0.1f32 },
+    ]
+    let ws = tokens_to_words(pieces, toks, 0.0)
+    assert(ws.len() == 2)
+    assert(words_to_text(ws.view_of()) == "hello world!")
+}
+
+test "a word written as a separate word mark keeps its space" {
+    let pieces: [str; 5] = ["<blk>", "▁at", "▁", "14", "%"]
+    let toks: [Token; 4] = [
+        Token { id: 1, frame: 10, logp: -0.1f32 },
+        Token { id: 2, frame: 12, logp: -0.1f32 },
+        Token { id: 3, frame: 13, logp: -0.1f32 },
+        Token { id: 4, frame: 14, logp: -0.1f32 },
+    ]
+    assert(words_to_text(tokens_to_words(pieces, toks, 0.0).view_of()) == "at 14%")
+}
+
+test "the most confident reading wins, and language detection settles ties" {
+    // measured on "De marge blijft op veertien procent": detection says English, the Dutch model is sure
+    let short: [Reading; 2] = [Reading { tongue: 0, confidence: -0.32f32, odds: 0.70f32 }, Reading { tongue: 1, confidence: -0.05f32, odds: 0.05f32 }]
+    assert(best_reading(short, 0) == 1)
+    // both write the same English; detection knows which it is
+    let tie: [Reading; 2] = [Reading { tongue: 0, confidence: -0.21f32, odds: 0.78f32 }, Reading { tongue: 1, confidence: -0.09f32, odds: 0.001f32 }]
+    assert(best_reading(tie, 1) == 0)
+    // a model that wrote nothing never wins from one that did
+    let none: [Reading; 2] = [Reading { tongue: 0, confidence: confidence([]), odds: 0.9f32 }, Reading { tongue: 1, confidence: -0.6f32, odds: 0.01f32 }]
+    assert(best_reading(none, 0) == 1)
+    // no real difference: stay in the language spoken so far
+    let same: [Reading; 2] = [Reading { tongue: 0, confidence: -0.10f32, odds: 0.4f32 }, Reading { tongue: 1, confidence: -0.09f32, odds: 0.4f32 }]
+    assert(best_reading(same, 0) == 0)
+}

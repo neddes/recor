@@ -1,0 +1,244 @@
+namespace tinyasr
+
+// Transcript segments, WAV file reader/resampler (to 16 kHz mono f32), and Telegram TinyASR model catalog.
+
+
+@derive(std.Json)
+pub struct ModelPack {
+    pub id: str = ""
+    pub filename: str = ""
+    pub languages: str = ""
+    pub size_mb: u32 = 34
+    pub url: str = ""
+}
+
+pub fn model_catalog() -> Vec<ModelPack> {
+    let base = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models"
+    [
+        ModelPack {
+            id: "en-es-it-pt", filename: "en-es-it-pt.tzf",
+            languages: "English, Spanish, Italian, Portuguese", size_mb: 32,
+            url: "$base/en-es-it-pt.tzf.gz",
+        },
+        ModelPack {
+            id: "nl-sv-no-da-is-af", filename: "nl-sv-no-da-is-af.tzf",
+            languages: "Dutch, Swedish, Norwegian, Danish, Icelandic, Afrikaans", size_mb: 38,
+            url: "$base/nl-sv-no-da-is-af.tzf.gz",
+        },
+        ModelPack {
+            id: "fr-de", filename: "fr-de.tzf",
+            languages: "French, German", size_mb: 32,
+            url: "$base/fr-de.tzf.gz",
+        },
+        ModelPack {
+            id: "en-ru-uk", filename: "en-ru-uk.tzf",
+            languages: "English, Russian, Ukrainian", size_mb: 33,
+            url: "$base/en-ru-uk.tzf.gz",
+        },
+        ModelPack {
+            id: "pl-cs-sk", filename: "pl-cs-sk.tzf",
+            languages: "Polish, Czech, Slovak", size_mb: 32,
+            url: "$base/pl-cs-sk.tzf.gz",
+        },
+        ModelPack {
+            id: "zh", filename: "zh.tzf",
+            languages: "Chinese (Simplified & Traditional)", size_mb: 37,
+            url: "$base/zh.tzf.gz",
+        },
+        ModelPack {
+            id: "ja", filename: "ja.tzf",
+            languages: "Japanese", size_mb: 39,
+            url: "$base/ja.tzf.gz",
+        },
+    ]
+}
+
+@derive(std.Json)
+pub struct SegmentResult {
+    pub language: str = ""
+    pub text: str = ""
+    pub start: f32 = 0.0f32
+    pub end: f32 = 0.0f32
+    pub words: Vec<Word> = []
+}
+
+// ---- WAV files ----
+
+/// Reads a WAV file as 16 kHz mono, a piece at a time, so an hour of audio doesn't have to fit in memory.
+/// PCM of 8, 16, 24 and 32 bits and floats of 32 and 64, any sample rate and number of channels.
+pub linear struct WavReader {
+    fd: std.os.Fd
+    float: bool
+    channels: u64
+    rate: u64
+    width: u64          // bytes per sample
+    at: u64             // the next byte
+    end: u64
+    held: Vec<f32>      // samples at the file's rate that the next piece still needs
+    held_from: u64      // the first of them, counted from the start
+    out: u64            // 16 kHz samples given so far
+}
+
+priv fn le(b: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0u64..n { v = v | (b[at + i].to_u64() << (8 * i)) }
+    v
+}
+
+priv fn read_exact(fd: std.os.Fd, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { ModelError } {
+    let b = std.bytes.Bytes.with_capacity(n)
+    while b.len() < n {
+        let got = std.sys.Fs.read_at(fd, at + b.len(), n - b.len(), mut b) catch { std.sys.IoError { .. } => fail ModelError { msg: "the audio file can't be read" } }
+        if got == 0 { fail ModelError { msg: "the audio file is cut off" } }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+@derive(Copy)
+priv struct WavInfo {
+    pub float: bool = false
+    pub channels: u64 = 0
+    pub rate: u64 = 0
+    pub width: u64 = 0
+    pub start: u64 = 0
+    pub end: u64 = 0
+}
+
+priv fn wav_info(fd: std.os.Fd) -> WavInfo needs { std.sys.Fs } fails { ModelError } {
+    let size = std.sys.Fs.size(fd) catch { std.sys.IoError { .. } => fail ModelError { msg: "the audio file can't be read" } }
+    if size < 12 { fail ModelError { msg: "not a WAV file" } }
+    let head = read_exact(fd, 0, 12)?
+    if le(head.view_of(), 0, 4) != 1179011410 || le(head.view_of(), 8, 4) != 1163280727 { fail ModelError { msg: "not a WAV file" } }
+    let w = WavInfo {}
+    let pos: u64 = 12
+    while pos + 8 <= size {
+        let c = read_exact(fd, pos, 8)?
+        let id = le(c.view_of(), 0, 4)
+        let len = le(c.view_of(), 4, 4)
+        let body = pos + 8
+        if id == 544501094 { // "fmt "
+            if len < 16 || body + len > size { fail ModelError { msg: "the WAV file's format is damaged" } }
+            let f = read_exact(fd, body, std.num.min(len, 40))?
+            let kind = le(f.view_of(), 0, 2)
+            // extensible: the real kind is the first part of the sub-format
+            if kind == 65534 && f.len() >= 26 { kind = le(f.view_of(), 24, 2) }
+            w.channels = le(f.view_of(), 2, 2)
+            w.rate = le(f.view_of(), 4, 4)
+            let bits = le(f.view_of(), 14, 2)
+            w.float = kind == 3
+            w.width = bits / 8
+            let known = (kind == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32)) || (kind == 3 && (bits == 32 || bits == 64))
+            if !known { fail ModelError { msg: "this WAV file's encoding (type $kind, $bits bits) isn't supported: use PCM or float" } }
+            if w.channels == 0 || w.channels > 64 || w.rate < 1000 || w.rate > 768000 || le(f.view_of(), 12, 2) != w.width * w.channels {
+                fail ModelError { msg: "the WAV file's format is damaged" }
+            }
+        } else if id == 1635017060 { // "data"
+            if w.channels == 0 { fail ModelError { msg: "the WAV file has no format" } }
+            w.start = body
+            // a file still being written, or streamed, doesn't know its length yet
+            let open = len >= 4294967000u64 || (len == 0 && body < size)
+            if !open && body + len > size { fail ModelError { msg: "the WAV file is cut off" } }
+            w.end = if open { size } else { body + len }
+            w.end -= (w.end - w.start) % (w.width * w.channels)
+            if w.end == w.start { fail ModelError { msg: "the WAV file has no audio" } }
+            return w
+        }
+        pos = body + len + (len & 1)
+    }
+    fail ModelError { msg: "the WAV file has no audio" }
+}
+
+/// Whether `WavReader.open` failed because the file is something else than PCM or float in a WAV file, and not
+/// because it is damaged or can't be read.
+pub fn other_format(e: ModelError) -> bool { e.msg == "not a WAV file" || e.msg.contains("isn't supported") }
+
+pub fn WavReader.open(path: str) -> WavReader needs { std.sys.Fs } fails { ModelError } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => fail ModelError { msg: "cannot read audio file '$path'" } }
+    match (try wav_info(fd)) {
+        .Ok(w) => WavReader {
+            fd: move fd, float: w.float, channels: w.channels, rate: w.rate, width: w.width, at: w.start, end: w.end,
+            held: [], held_from: 0, out: 0,
+        }
+        .Err(e) => {
+            let _ = shut(move fd)
+            fail e
+        }
+    }
+}
+
+priv fn shut(move fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+pub fn WavReader.close(move r: WavReader) needs { std.sys.Fs } {
+    let WavReader { fd, .. } = move r
+    let _ = shut(move fd)
+}
+
+priv fn sample_at(b: [u8], at: u64, width: u64, float: bool) -> f32 {
+    let u = le(b, at, width)
+    if float { return if width == 4 { std.f32.from_bits(u.to_u32()) } else { std.f64.from_bits(u).to_f32() } }
+    // 8 bits are unsigned, the others two's complement
+    if width == 1 { return (u.to_f32() - 128.0f32) / 128.0f32 }
+    let half: u64 = 1u64 << (width * 8 - 1)
+    let v = if u >= half { u.to_f64() - 2.0 * half.to_f64() } else { u.to_f64() }
+    (v / half.to_f64()).to_f32()
+}
+
+/// The next second or so of audio at 16 kHz; empty at the end.
+pub fn WavReader.next(mut r: WavReader) -> Vec<f32> needs { std.sys.Fs } fails { ModelError } {
+    let out: Vec<f32> = []
+    while out.is_empty() {
+        let frame = r.width * r.channels
+        let n = std.num.min(r.rate * frame, r.end - r.at)
+        if n > 0 {
+            let raw = read_exact(r.fd, r.at, n)?
+            r.at += n
+            for i in 0u64..n / frame {
+                let sum = 0.0f32
+                for c in 0u64..r.channels { sum += sample_at(raw.view_of(), i * frame + c * r.width, r.width, r.float) }
+                r.held.push(sum / r.channels.to_f32())
+            }
+        }
+        let last = r.at >= r.end
+        let have = r.held_from + r.held.len()
+        // sample `out` lies at out * rate / 16000, between two of the file's
+        loop {
+            let num = r.out * r.rate
+            let i = num / SAMPLE_RATE
+            if i >= have || (i + 1 >= have && !last) { break }
+            let a = r.held[i - r.held_from]
+            let b = if i + 1 < have { r.held[i + 1 - r.held_from] } else { a }
+            out.push(a + (b - a) * ((num % SAMPLE_RATE).to_f32() / SAMPLE_RATE.to_f32()))
+            r.out += 1
+        }
+        let need = std.num.min(r.out * r.rate / SAMPLE_RATE, have)
+        if need > r.held_from {
+            r.held = r.held.slice(need - r.held_from, r.held.len())
+            r.held_from = need
+        }
+        if last { break }
+    }
+    out
+}
+
+/// A whole WAV file at 16 kHz mono, for short ones.
+pub fn read_wav_16k(path: str) -> Vec<f32> needs { std.sys.Fs } fails { ModelError } {
+    let r = WavReader.open(path)?
+    let out: Vec<f32> = []
+    loop {
+        match (try r.next()) {
+            .Ok(pcm) => {
+                if pcm.is_empty() { break }
+                for v in pcm { out.push(v) }
+            }
+            .Err(e) => {
+                WavReader.close(move r)
+                fail e
+            }
+        }
+    }
+    WavReader.close(move r)
+    out
+}
