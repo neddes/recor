@@ -82,6 +82,11 @@ pub fn main() -> u8 {
             if !s.custom_api_key.is_empty() { s.custom_api_key = "(set)" }
             return write_stdout(pretty_json(s))
         }
+        if req.cmd == "vocab" {
+            let (code, body) = cli_vocab(req)
+            if !body.is_empty() { let _ = write_stdout(body) }
+            return code
+        }
 
         let cwd = ""
         provide { std.sys.FsSys } {

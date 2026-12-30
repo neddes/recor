@@ -244,14 +244,21 @@ priv fn tab_models(p: u64, host: u64) needs { std.sys.Env, std.sys.Fs, macui.App
 
     let top = P_TALL - 190.0 - card_h
     let _ = macui.heading_label(host, c"Advanced", P_PAD, top - 28.0, w)
-    let adv = macui.panel_card(host, macui.rect(P_PAD, top - 146.0, w, 110.0))
-    let _ = macui.row_label(adv, c"Mixed languages", 16.0, 78.0, 300.0, 18.0)
-    let _ = macui.note_label(adv, c"With Auto, picks the language per sentence. Off: one per recording, less CPU.", macui.rect(16.0, 60.0, w - 90.0, 16.0), 11.0)
-    let _ = ctrl(p, adv, macui.rect(w - 52.0, 70.0, 36.0, 24.0), K_SWITCH, 10, 0, 0, bit(s.mixed_languages))
-    macui.divide(adv, 50.0)
-    let _ = macui.row_label(adv, c"Decoding", 16.0, 16.0, 180.0, 18.0)
+    let adv = macui.panel_card(host, macui.rect(P_PAD, top - 196.0, w, 160.0))
+    let _ = macui.row_label(adv, c"Mixed languages", 16.0, 128.0, 300.0, 18.0)
+    let _ = macui.note_label(adv, c"With Auto, picks the language per sentence. Off: one per recording, less CPU.", macui.rect(16.0, 110.0, w - 90.0, 16.0), 11.0)
+    let _ = ctrl(p, adv, macui.rect(w - 52.0, 120.0, 36.0, 24.0), K_SWITCH, 10, 0, 0, bit(s.mixed_languages))
+    macui.divide(adv, 100.0)
+    let _ = macui.row_label(adv, c"Decoding", 16.0, 66.0, 180.0, 18.0)
     let bnames = macui.array([macui.lit(c"Fast (Greedy)"), macui.lit(c"Accurate (Beam 4)")])
-    let _ = ctrl(p, adv, macui.rect(w - 276.0, 11.0, 260.0, 28.0), K_SEG, 6, bnames, 0, if s.beam_width > 1 { 1 } else { 0 })
+    let _ = ctrl(p, adv, macui.rect(w - 276.0, 61.0, 260.0, 28.0), K_SEG, 6, bnames, 0, if s.beam_width > 1 { 1 } else { 0 })
+    macui.divide(adv, 50.0)
+    let vocab_csv = ""
+    for vi in 0u64..s.vocabulary.len() {
+        if vi > 0 { vocab_csv.push(", ") }
+        vocab_csv.push(s.vocabulary[vi])
+    }
+    ai_field(p, adv, c"NSTextField", c"Vocabulary", 12.0, vocab_csv, c"Comma-separated names, companies, terms", 6)
 }
 
 priv fn ai_field(p: u64, card: u64, class: std.ffi.CStr, title: std.ffi.CStr, y: f64, text: str, hint: std.ffi.CStr, tag: u64) needs { macui.AppKit } {
@@ -372,16 +379,24 @@ pub fn rc_prefs_action(this: u64, cmd: u64, sender: u64) {
                 macui.call1(macui.msg(macui.cls(c"NSWorkspace"), c"sharedWorkspace"), c"activateFileViewerSelectingURLs:", macui.array([u]))
             } else if cmd == macui.sel(c"aiFieldChanged:") {
                 let text = macui.text_of(macui.msg(sender, c"stringValue")).trim()
-                match macui.msg(sender, c"tag") {
+                let tag = macui.msg(sender, c"tag")
+                match tag {
                     0 => { s.ai_model = text }
                     1 => { s.ai_api_key = text }
                     2 => { s.ollama_model = text }
                     3 => { s.ai_endpoint = text }
                     4 => { s.custom_model = text }
-                    _ => { s.custom_api_key = text }
+                    5 => { s.custom_api_key = text }
+                    _ => {
+                        let raw_terms: Vec<str> = []
+                        for part in text.split(",") { raw_terms.push(part.trim()) }
+                        s.vocabulary = normalize_vocab_list(raw_terms.view_of())
+                    }
                 }
                 keep_settings(s)
-                macui.set_text(macui.prop(this, c"rcAiLine"), ai_line(s))
+                if tag != 6 && macui.prop(this, c"rcAiLine") != 0 {
+                    macui.set_text(macui.prop(this, c"rcAiLine"), ai_line(s))
+                }
             } else if cmd == macui.sel(c"windowWillClose:") {
                 macui.call1(macui.msg(this, c"window"), c"makeFirstResponder:", 0)
             } else if cmd == macui.sel(c"downloadPack:") {

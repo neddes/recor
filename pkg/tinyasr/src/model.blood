@@ -9,6 +9,120 @@ priv const TDT_MAX_SYM: u64 = 5
 priv const MAX_SYMBOLS: u64 = 3
 priv const EOU_TOKEN: u32 = 12
 priv const HEAD_K: u64 = 50
+priv const BIAS_STEP: f32 = 1.6f32
+
+pub struct BiasNode {
+    pub children: Vec<(u32, u64)>
+    pub is_end: bool
+}
+
+/// Prefix trie over SentencePiece token IDs for shallow-fusion beam biasing with rollback.
+pub struct BiasTrie {
+    pub nodes: Vec<BiasNode>
+}
+
+pub fn BiasTrie.empty() -> BiasTrie {
+    BiasTrie { nodes: [] }
+}
+
+pub fn BiasTrie.is_empty(b: BiasTrie) -> bool {
+    b.nodes.len() <= 1
+}
+
+priv fn BiasTrie.find_child(b: BiasTrie, node: u64, id: u32) -> Option<u64> {
+    if node >= b.nodes.len() { return .None }
+    for ch in b.nodes[node].children {
+        if ch.0 == id { return .Some(ch.1) }
+    }
+    .None
+}
+
+/// Steps the trie state on emitting `id`, returning `(next_node, next_acc, score_delta)`.
+/// Unfinished partial matches roll back their accumulated bonus immediately upon leaving the trie.
+pub fn BiasTrie.step(b: BiasTrie, node: u64, acc: f32, id: u32) -> (u64, f32, f32) {
+    if b.is_empty() || id == 0 { return (node, acc, 0.0f32) }
+    if b.find_child(node, id) is .Some(next) {
+        if b.nodes[next].is_end {
+            return (0, 0.0f32, BIAS_STEP)
+        }
+        return (next, acc + BIAS_STEP, BIAS_STEP)
+    }
+    // Left the trie before completing a term: roll back any partial bonus.
+    let delta = -acc
+    if node != 0 {
+        if b.find_child(0, id) is .Some(next) {
+            if b.nodes[next].is_end { return (0, 0.0f32, delta + BIAS_STEP) }
+            return (next, BIAS_STEP, delta + BIAS_STEP)
+        }
+    }
+    (0, 0.0f32, delta)
+}
+
+/// Tokenizes `phrase` into SentencePiece IDs allowed in `jo.ids` using greedy longest match.
+priv fn tokenize_for_lang(pieces: [str], allowed: [u32], phrase: str) -> Vec<u32> {
+    let target = "▁${phrase.trim().replace(" ", "▁")}"
+    let ids: Vec<u32> = []
+    let pos: u64 = 0
+    while pos < target.len() {
+        let best_id: u32 = 0
+        let best_len: u64 = 0
+        let rest = target[pos..target.len()]
+        for id in allowed {
+            if id == 0 || id == EOU_TOKEN { continue }
+            let idx = id.to_u64()
+            if idx >= pieces.len() { continue }
+            let p = pieces[idx]
+            if p.len() > best_len && rest.starts_with(p) {
+                best_len = p.len()
+                best_id = id
+            }
+        }
+        if best_len == 0 { return [] }
+        ids.push(best_id)
+        pos += best_len
+    }
+    ids
+}
+
+priv fn insert_bias_seq(mut trie: BiasTrie, seq: [u32]) {
+    if seq.is_empty() { return }
+    if trie.nodes.is_empty() { trie.nodes.push(BiasNode { children: [], is_end: false }) }
+    let cur: u64 = 0
+    for id in seq {
+        let found: Option<u64> = .None
+        for ch in trie.nodes[cur].children {
+            if ch.0 == id { found = .Some(ch.1); break }
+        }
+        if found is .Some(nxt) {
+            cur = nxt
+        } else {
+            let nxt = trie.nodes.len()
+            trie.nodes.push(BiasNode { children: [], is_end: false })
+            trie.nodes[cur].children.push((id, nxt))
+            cur = nxt
+        }
+    }
+    trie.nodes[cur].is_end = true
+}
+
+/// Builds a bias trie for `lang` from user-supplied vocabulary terms.
+pub fn Model.build_bias_trie(m: Model, lang: u64, terms: [str]) -> BiasTrie {
+    if terms.is_empty() || lang >= m.joiner.out.len() { return BiasTrie.empty() }
+    let allowed = m.joiner.out[lang].ids.view_of()
+    let trie = BiasTrie { nodes: [BiasNode { children: [], is_end: false }] }
+    for raw in terms {
+        let t = raw.trim()
+        if t.len() < 4 { continue }
+        let seq = tokenize_for_lang(m.pieces.view_of(), allowed, t)
+        if seq.len() >= 2 || t.len() >= 5 { insert_bias_seq(mut trie, seq.view_of()) }
+        let low = std.text.lower(t)
+        if low != t {
+            let lseq = tokenize_for_lang(m.pieces.view_of(), allowed, low)
+            if lseq.len() >= 2 || low.len() >= 5 { insert_bias_seq(mut trie, lseq.view_of()) }
+        }
+    }
+    if trie.nodes.len() <= 1 { BiasTrie.empty() } else { trie }
+}
 
 @derive(Copy, Eq)
 pub struct Token {
@@ -544,6 +658,8 @@ priv struct Hyp {
     pub dec: Decoding
     pub logp: f32
     pub toks: Vec<Token>
+    pub bias_node: u64
+    pub bias_acc: f32
 }
 
 priv fn same_toks(a: [Token], b: [Token]) -> bool {
@@ -566,12 +682,13 @@ priv fn merge_hyp(mut list: Vec<Hyp>, move hy: Hyp) {
     list.push(move hy)
 }
 
-priv fn Model.beam_rnnt(m: Model, enc: [f32], t: u64, lang: u64, beam: u64) -> Vec<Token> needs { Blas } {
+priv fn Model.beam_rnnt(m: Model, enc: [f32], t: u64, lang: u64, beam: u64, bias: BiasTrie) -> Vec<Token> needs { Blas } {
     if t == 0 { return [] }
     let ep = m.joiner.enc.apply(enc, t)
     let jd = m.joiner.enc.out_dim()
     let jo = m.joiner.out[lang]
-    let hyps: Vec<Hyp> = [Hyp { dec: m.new_decoding(lang), logp: 0.0f32, toks: [] }]
+    let use_bias = !bias.is_empty()
+    let hyps: Vec<Hyp> = [Hyp { dec: m.new_decoding(lang), logp: 0.0f32, toks: [], bias_node: 0, bias_acc: 0.0f32 }]
 
     for i in 0u64..t {
         let nh = hyps.len()
@@ -584,8 +701,8 @@ priv fn Model.beam_rnnt(m: Model, enc: [f32], t: u64, lang: u64, beam: u64) -> V
         let lg = jo.lin.apply(hrows.view_of(), nh)
         let vn = lg.len() / nh
 
-        // Keep top `beam` candidates: (score, hi, k, tok_logp)
-        let cands: Vec<(f32, u64, u64, f32)> = []
+        // Keep top `beam` candidates: (score, hi, k, tok_logp, next_node, next_acc)
+        let cands: Vec<(f32, u64, u64, f32, u64, f32)> = []
         for hi in 0u64..nh {
             let loff = hi * vn
             let logit = lg.view_of()[loff..loff + vn]
@@ -593,15 +710,19 @@ priv fn Model.beam_rnnt(m: Model, enc: [f32], t: u64, lang: u64, beam: u64) -> V
             for j in 1u64..vn { if logit[j] > max_v { max_v = logit[j] } }
             let lse = log_sum_exp(logit, max_v)
             let base = hyps[hi].logp
+            let bnode = hyps[hi].bias_node
+            let bacc = hyps[hi].bias_acc
             for k in 0u64..vn {
                 let lp = logit[k] - lse
-                let sc = base + lp
+                let id = jo.ids[k]
+                let (nn, na, bd) = if use_bias && id != 0 { bias.step(bnode, bacc, id) } else { (bnode, bacc, 0.0f32) }
+                let sc = base + lp + bd
                 if cands.len() < beam || sc > cands[cands.len() - 1].0 {
                     let pos = cands.len()
                     for p in 0u64..cands.len() {
                         if sc > cands[p].0 { pos = p; break }
                     }
-                    cands.push((sc, hi, k, lp))
+                    cands.push((sc, hi, k, lp, nn, na))
                     let j = cands.len() - 1
                     while j > pos {
                         let tmp = cands[j]
@@ -616,10 +737,12 @@ priv fn Model.beam_rnnt(m: Model, enc: [f32], t: u64, lang: u64, beam: u64) -> V
 
         let next: Vec<Hyp> = []
         for cand in cands {
-            let (sc, hi, k, lp) = cand
+            let (sc, hi, k, lp, nn, na) = cand
             let id = jo.ids[k]
             let hy = hyps[hi].clone()
             hy.logp = sc
+            hy.bias_node = nn
+            hy.bias_acc = na
             if id != 0 {
                 hy.toks.push(Token { id, frame: i.to_u32(), logp: lp })
                 m.advance(mut hy.dec, id)
@@ -630,8 +753,10 @@ priv fn Model.beam_rnnt(m: Model, enc: [f32], t: u64, lang: u64, beam: u64) -> V
     }
 
     let best_i: u64 = 0
+    let best_sc = hyps[0].logp - hyps[0].bias_acc
     for i in 1u64..hyps.len() {
-        if hyps[i].logp > hyps[best_i].logp { best_i = i }
+        let sc = hyps[i].logp - hyps[i].bias_acc
+        if sc > best_sc { best_sc = sc; best_i = i }
     }
     hyps[best_i].toks.clone()
 }
@@ -641,6 +766,8 @@ priv struct TdtHyp {
     pub logp: f32
     pub toks: Vec<Token>
     pub pending: bool        // its last token hasn't gone through the decoder yet
+    pub bias_node: u64
+    pub bias_acc: f32
 }
 
 priv fn merge_tdt(mut list: Vec<TdtHyp>, move hy: TdtHyp) {
@@ -690,15 +817,16 @@ priv fn top_places(v: [f32], n: u64) -> Vec<u64> {
 
 /// Beam search for models that also predict how many frames a token lasts: over tokens and durations. A
 /// hypothesis waits in the bucket of the frame it moved on to.
-priv fn Model.beam_tdt(m: Model, dur: Linear, enc: [f32], t: u64, lang: u64, beam: u64) -> Vec<Token> needs { Blas } {
+priv fn Model.beam_tdt(m: Model, dur: Linear, enc: [f32], t: u64, lang: u64, beam: u64, bias: BiasTrie) -> Vec<Token> needs { Blas } {
     if t == 0 { return [] }
     let ep = m.joiner.enc.apply(enc, t)
     let jd = m.joiner.enc.out_dim()
     let jo = m.joiner.out[lang]
+    let use_bias = !bias.is_empty()
     // the last bucket is for hypotheses past the end
     let buckets: Vec<Vec<TdtHyp>> = []
     for _ in 0u64..t + 1 { buckets.push([]) }
-    buckets[0].push(TdtHyp { dec: m.new_decoding(lang), logp: 0.0f32, toks: [], pending: false })
+    buckets[0].push(TdtHyp { dec: m.new_decoding(lang), logp: 0.0f32, toks: [], pending: false, bias_node: 0, bias_acc: 0.0f32 })
     for i in 0u64..t {
         let cur = std.mem.take(mut buckets[i])
         for _ in 0u64..TDT_MAX_SYM + 1 {
@@ -721,14 +849,27 @@ priv fn Model.beam_tdt(m: Model, dur: Linear, enc: [f32], t: u64, lang: u64, bea
             for h in 0u64..n {
                 let lt = log_softmax(lt_all.view_of()[h * vn..(h + 1) * vn])
                 let ld = log_softmax(ld_all.view_of()[h * dn..(h + 1) * dn])
+                let bnode = kept[h].bias_node
+                let bacc = kept[h].bias_acc
+                let adj = if use_bias {
+                    let v = Vec.with_capacity<f32>(vn)
+                    for k in 0u64..vn {
+                        let id = jo.ids[k]
+                        let (_, _, bd) = if id != 0 { bias.step(bnode, bacc, id) } else { (bnode, bacc, 0.0f32) }
+                        v.push(lt[k] + bd)
+                    }
+                    v
+                } else {
+                    lt.clone()
+                }
                 let pairs: Vec<(u64, u64)> = []
                 let sums: Vec<f32> = []
-                for k in top_places(lt.view_of(), beam) {
+                for k in top_places(adj.view_of(), beam) {
                     for d in 0u64..dn {
                         // a blank always moves on
                         if jo.ids[k] == 0 && d == 0 { continue }
                         pairs.push((k, d))
-                        sums.push(lt[k] + ld[d])
+                        sums.push(adj[k] + ld[d])
                     }
                 }
                 for c in top_places(sums.view_of(), beam) {
@@ -736,6 +877,11 @@ priv fn Model.beam_tdt(m: Model, dur: Linear, enc: [f32], t: u64, lang: u64, bea
                     let nh = kept[h].clone()
                     nh.logp += sums[c]
                     if jo.ids[k] != 0 {
+                        if use_bias {
+                            let (nn, na, _) = bias.step(bnode, bacc, jo.ids[k])
+                            nh.bias_node = nn
+                            nh.bias_acc = na
+                        }
                         nh.toks.push(Token { id: jo.ids[k], frame: i.to_u32(), logp: lt[k] })
                         nh.pending = true
                     }
@@ -752,7 +898,7 @@ priv fn Model.beam_tdt(m: Model, dur: Linear, enc: [f32], t: u64, lang: u64, bea
         }
     }
     let ends: Vec<f32> = []
-    for hy in buckets[t] { ends.push(hy.logp) }
+    for hy in buckets[t] { ends.push(hy.logp - hy.bias_acc) }
     if ends.is_empty() { return [] }
     buckets[t][argmax_from(ends.view_of(), 0)].toks.clone()
 }
@@ -775,14 +921,18 @@ pub fn Model.encode_audio(m: Model, audio: [f32], lang: u64) -> (Vec<f32>, u64) 
     m.encode_full(feats.view_of(), t, lang)
 }
 
-pub fn Model.search(m: Model, enc: [f32], te: u64, lang: u64, beam: u64) -> Vec<Token> needs { Blas } {
+pub fn Model.search_biased(m: Model, enc: [f32], te: u64, lang: u64, beam: u64, bias: BiasTrie) -> Vec<Token> needs { Blas } {
     if te == 0 { return [] }
     if beam > 1 {
-        if m.dur is .Some(dur) { return m.beam_tdt(dur, enc, te, lang, beam) }
-        return m.beam_rnnt(enc, te, lang, beam)
+        if m.dur is .Some(dur) { return m.beam_tdt(dur, enc, te, lang, beam, bias) }
+        return m.beam_rnnt(enc, te, lang, beam, bias)
     }
     let dec = m.new_decoding(lang)
     m.greedy(enc, te, lang, mut dec, 0)
+}
+
+pub fn Model.search(m: Model, enc: [f32], te: u64, lang: u64, beam: u64) -> Vec<Token> needs { Blas } {
+    m.search_biased(enc, te, lang, beam, BiasTrie.empty())
 }
 
 pub fn Model.full(m: Model, audio: [f32], lang: u64, beam: u64) -> Vec<Token> needs { Blas } {

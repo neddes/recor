@@ -215,3 +215,20 @@ test "dominant language activates after speech warm-up and prefers dominant tong
     let genuine: [Reading; 2] = [Reading { tongue: 0, confidence: -0.45f32, odds: 0.05f32 }, Reading { tongue: 1, confidence: -0.10f32, odds: 0.92f32 }]
     assert(best_reading_with_dominant(genuine, 0, .Some(0)) == 1)
 }
+
+test "bias trie rewards completed terms and rolls back abandoned prefixes" {
+    let trie = BiasTrie { nodes: [
+        BiasNode { children: [(10, 1)], is_end: false },
+        BiasNode { children: [(20, 2)], is_end: false },
+        BiasNode { children: [], is_end: true },
+    ] }
+    // Partial match accumulates bonus.
+    let (n1, acc1, d1) = trie.step(0, 0.0f32, 10)
+    assert(n1 == 1 && acc1 > 0.0f32 && d1 > 0.0f32)
+    // Completing the term commits the bonus (acc resets to 0, positive delta).
+    let (n2, acc2, d2) = trie.step(n1, acc1, 20)
+    assert(n2 == 0 && acc2 == 0.0f32 && d2 > 0.0f32)
+    // Leaving the trie mid-word rolls back the accumulated partial bonus exactly.
+    let (n3, acc3, d3) = trie.step(n1, acc1, 99)
+    assert(n3 == 0 && acc3 == 0.0f32 && abs_f32(d3 + acc1) < 1e-5f32)
+}

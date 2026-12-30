@@ -572,3 +572,33 @@ test "config set validates language, booleans, beam width and template" {
         }
     }
 }
+
+test "vocabulary corrects near-matches conservatively, preserves raw_text and leaves ordinary words alone" {
+    let vocab: [str; 7] = ["Nordveld Systems", "Veldhoven", "Kranenburg", "Vermeulen", "Zilvermeer", "Kestrel", "Recor"]
+    let (t1, c1) = apply_vocab_corrections("We hebben een gesprek met Noordveld Systems in Velthoven.", vocab)
+    assert(c1 && t1 == "We hebben een gesprek met Nordveld Systems in Veldhoven.")
+
+    let (t2, c2) = apply_vocab_corrections("Vraag aan vermeulen of Kranen burg het voor zilvermeer regelt.", vocab)
+    assert(c2 && t2 == "Vraag aan Vermeulen of Kranenburg het voor Zilvermeer regelt.")
+
+    // False-correction negative controls: ordinary Dutch/English words MUST NOT be altered.
+    let ordinary = "Het kasteel in het noord veld heeft een nieuw systeem van metaal en zilver en meer record water."
+    let (t3, c3) = apply_vocab_corrections(ordinary, vocab)
+    assert(!c3 && t3 == ordinary)
+
+    // Original wording is preserved in raw_text and retrievable via note_with_raw_text.
+    let lines: Vec<TranscriptLine> = [
+        TranscriptLine { speaker: "Other", text: "Afspraak met Noordveld Systems in Velthoven.", start_sec: 1.0f32, end_sec: 4.0f32 },
+        TranscriptLine { speaker: "Me", text: "Prima, ik stuur het kasteel overzicht door.", start_sec: 5.0f32, end_sec: 7.0f32 },
+    ]
+    apply_vocab_to_lines(mut lines, vocab)
+    assert(lines[0].text == "Afspraak met Nordveld Systems in Veldhoven.")
+    assert(lines[0].raw_text == "Afspraak met Noordveld Systems in Velthoven.")
+    assert(lines[1].text == "Prima, ik stuur het kasteel overzicht door." && lines[1].raw_text.is_empty())
+    let note = MeetingNote { id: "v1", transcript: move lines }
+    let raw_note = note_with_raw_text(note)
+    assert(raw_note.transcript[0].text == "Afspraak met Noordveld Systems in Velthoven.")
+
+    // Default settings ship with empty vocabulary (nothing built in).
+    assert(default_settings("/h").vocabulary.is_empty())
+}

@@ -1037,7 +1037,9 @@ priv fn follow_recording(home: str, rec: Recording) -> Outcome needs { std.sys.E
 
         if rec_model.is_none() {
             let langs = languages_for(home, lang, !fixed, s)
-            rec_model = .Some(load_recognizer(home, langs.view_of())?)
+            let loaded = load_recognizer(home, langs.view_of())?
+            if !s.vocabulary.is_empty() { loaded.set_vocabulary(s.vocabulary.view_of()) }
+            rec_model = .Some(move loaded)
             ts = [tinyasr.Transcriber.new(0, s.beam_width.to_u64()), tinyasr.Transcriber.new(0, s.beam_width.to_u64())]
         }
         let .Some(r) = rec_model else { return Outcome { error: "No speech model" } }
@@ -1098,7 +1100,9 @@ priv fn follow_recording(home: str, rec: Recording) -> Outcome needs { std.sys.E
             let spoken = spoken_languages(lines.view_of())
             let samples = std.num.max(size[0], size[1])
             let seconds = if samples == 0 { 0u32 } else { std.num.max(1u64, samples / 16000).to_u32() }
-            return Outcome { lines: merge_lines(lines.view_of()), language: if spoken.is_empty() { lang } else { spoken[0].clone() }, seconds, samples }
+            let merged = merge_lines(lines.view_of())
+            apply_vocab_to_lines(mut merged, s.vocabulary.view_of())
+            return Outcome { lines: move merged, language: if spoken.is_empty() { lang } else { spoken[0].clone() }, seconds, samples }
         }
     }
 }

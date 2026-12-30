@@ -37,6 +37,7 @@ pub struct Settings {
     pub custom_api_key: str = ""
     pub launch_at_startup: bool = false
     pub save_markdown_folder: str = ""
+    pub vocabulary: Vec<str> = []
     pub hotkeys: RecorHotkeys = RecorHotkeys {}
 }
 
@@ -109,6 +110,7 @@ pub fn normalize_settings(mut s: Settings, home: str) {
     if s.save_markdown_folder.is_empty() && !home.is_empty() {
         s.save_markdown_folder = std.path.join(home, "Documents/Recor")
     }
+    s.vocabulary = normalize_vocab_list(s.vocabulary.view_of())
 }
 
 pub fn load_settings() -> Settings needs { std.sys.Env, std.sys.Fs } {

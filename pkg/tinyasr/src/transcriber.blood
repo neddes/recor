@@ -242,7 +242,7 @@ priv fn Transcriber.read_in(t: Transcriber, r: Recognizer, tongue: u64, x: [f32]
     let g = r.tongues[tongue]
     let m = r.packs[g.pack]
     let (enc, te) = m.encode_audio(x, g.lang)
-    let toks = m.search(enc.view_of(), te, g.lang, t.beam)
+    let toks = m.search_biased(enc.view_of(), te, g.lang, t.beam, g.bias)
     let ws = t.words_of(m, toks.view_of(), map)
     // The TDT models lose nothing this way. Beam search on the others sometimes prefers to write nothing for a stretch it did hear.
     // Greedy cannot skip that way: when it wrote clearly more, its text is the right one.

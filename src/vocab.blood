@@ -1,0 +1,240 @@
+namespace recor
+
+// User-configured local vocabulary (names, companies, technical terms; nothing built in).
+// Conservative near-match correction preserves the original ASR wording in `TranscriptLine.raw_text`
+// and refuses to alter common ordinary words.
+
+@derive(std.Json)
+pub struct VocabReply {
+    pub ok: bool = true
+    pub vocabulary: Vec<str> = []
+}
+
+/// Normalizes a vocabulary list: trims whitespace, drops empty entries and deduplicates case-insensitively.
+pub fn normalize_vocab_list(terms: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Vec<str> = []
+    for raw in terms {
+        let t = raw.trim()
+        if t.is_empty() { continue }
+        let key = fold_latin(t)
+        if !seen.contains(key) {
+            seen.push(key)
+            out.push(t)
+        }
+    }
+    out
+}
+
+pub fn add_vocab_term(mut s: Settings, raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() { return "vocabulary term cannot be empty" }
+    let key = fold_latin(t)
+    let updated: Vec<str> = []
+    let replaced = false
+    for cur in s.vocabulary {
+        if fold_latin(cur) == key {
+            updated.push(t.clone())
+            replaced = true
+        } else {
+            updated.push(cur.clone())
+        }
+    }
+    if !replaced { updated.push(t) }
+    s.vocabulary = move updated
+    ""
+}
+
+pub fn remove_vocab_term(mut s: Settings, raw: str) -> bool {
+    let key = fold_latin(raw.trim())
+    if key.is_empty() { return false }
+    let kept: Vec<str> = []
+    let removed = false
+    for cur in s.vocabulary {
+        if fold_latin(cur) == key { removed = true } else { kept.push(cur.clone()) }
+    }
+    s.vocabulary = move kept
+    removed
+}
+
+priv fn is_common_vocab_stopword(w: str) -> bool {
+    let stops: [str; 48] = [
+        "the", "and", "that", "this", "with", "from", "have", "were", "their", "there", "about", "which",
+        "would", "could", "should", "other", "after", "first", "where", "under", "metal", "record", "order", "water",
+        "maar", "voor", "naar", "over", "onder", "tussen", "zonder", "binnen", "buiten", "worden", "hebben", "kunnen",
+        "moeten", "zullen", "willen", "deze", "onze", "jullie", "kasteel", "meubel", "systeem", "noord", "zilver", "vermeld",
+    ]
+    for s in stops { if s == w { return true } }
+    false
+}
+
+priv fn same_initial_group(a: str, b: str) -> bool {
+    if a.is_empty() || b.is_empty() { return false }
+    let pa = phonetic_key(a)
+    let pb = phonetic_key(b)
+    if pa.is_empty() || pb.is_empty() { return false }
+    pa.byte(0) == pb.byte(0)
+}
+
+/// Conservative check whether folded candidate `cand` should be replaced by folded vocabulary `term`.
+/// Short terms (<= 4 chars) require an exact match; longer terms allow exact phonetic equality
+/// (e.g. "Noordveld" -> "Nordveld", "Velthoven" -> "Veldhoven") or a single edit on >= 7 chars.
+priv fn is_safe_vocab_match(cand: str, term: str) -> bool {
+    if cand.is_empty() || term.is_empty() { return false }
+    if cand == term { return true }
+    // Never fuzzy-replace a common ordinary word.
+    if is_common_vocab_stopword(cand) { return false }
+    let tl = term.len()
+    let cl = cand.len()
+    if tl <= 4 { return false }
+    let diff = if tl > cl { tl - cl } else { cl - tl }
+    if diff > 2 { return false }
+
+    let ed = edit_distance(cand, term)
+    let pc = phonetic_key(cand)
+    let pt = phonetic_key(term)
+    let pd = edit_distance(pc, pt)
+
+    // Exact phonetic match with small spelling difference (e.g. Noordveld/Nordveld, Filips/Philips, Velthoven/Veldhoven).
+    if pd == 0 && ed <= 2 && cl >= 4 { return true }
+    // Single edit on a 7+ letter name with matching phonetic initial (e.g. Kranenberg/Kranenburg).
+    if tl >= 7 && cl >= 6 && ed == 1 && same_initial_group(cand, term) { return true }
+    // Up to 2 edits on a 9+ letter name when phonetically within 1 step and same initial.
+    if tl >= 9 && cl >= 8 && ed <= 2 && pd <= 1 && same_initial_group(cand, term) { return true }
+    false
+}
+
+/// Applies conservative vocabulary replacement to `text`. Returns `(result, changed)`.
+pub fn apply_vocab_corrections(text: str, vocab: [str]) -> (str, bool) {
+    if text.is_empty() || vocab.is_empty() { return (text.clone(), false) }
+    let words = tokenize_words(text)
+    if words.is_empty() { return (text.clone(), false) }
+
+    // Pre-tokenize vocabulary terms (multi-word terms first so "Nordveld Systems" beats "Nordveld").
+    let terms: Vec<(str, Vec<str>, str)> = [] // (display, folded_words, joined_folded)
+    for raw in vocab {
+        let disp = raw.trim()
+        if disp.is_empty() { continue }
+        let wsp = tokenize_words(disp)
+        if wsp.is_empty() { continue }
+        let fw: Vec<str> = []
+        let joined = ""
+        for w in wsp {
+            fw.push(w.norm.clone())
+            joined.push(w.norm)
+        }
+        terms.push((disp, fw, joined))
+    }
+    terms.sort_by { a, b =>
+        if a.1.len() != b.1.len() { std.Ord.cmp(b.1.len(), a.1.len()) }
+        else { std.Ord.cmp(b.2.len(), a.2.len()) }
+    }
+
+    let out = ""
+    let cursor: u64 = 0
+    let changed = false
+    let i: u64 = 0
+    while i < words.len() {
+        let matched_len: u64 = 0
+        let replacement = ""
+        for tm in terms {
+            let k = tm.1.len()
+            // Case 1: k-word term matching k consecutive words.
+            if i + k <= words.len() {
+                let all_ok = for j in 0u64..k {
+                    if !is_safe_vocab_match(words[i + j].norm, tm.1[j]) { break false }
+                } else { true }
+                if all_ok {
+                    let orig = text[words[i].start..words[i + k - 1].end]
+                    if orig != tm.0 {
+                        matched_len = k
+                        replacement = tm.0.clone()
+                        break
+                    } else {
+                        // Already exact: lock these words so shorter terms cannot touch them.
+                        matched_len = k
+                        replacement = orig.clone()
+                        break
+                    }
+                }
+            }
+            // Case 2: single-word term (>= 6 chars) split across 2 adjacent words ("Kranen burg" -> "Kranenburg").
+            if k == 1 && tm.2.len() >= 6 && i + 1 < words.len() {
+                let pair = "${words[i].norm}${words[i + 1].norm}"
+                if pair.len() >= 5 && is_safe_vocab_match(pair, tm.2) {
+                    // Only merge across plain space (not punctuation like comma/period).
+                    let between = text[words[i].end..words[i + 1].start]
+                    if between == " " || between == "-" {
+                        matched_len = 2
+                        replacement = tm.0.clone()
+                        break
+                    }
+                }
+            }
+        }
+        if matched_len > 0 {
+            let span_start = words[i].start
+            let span_end = words[i + matched_len - 1].end
+            out.push(text[cursor..span_start])
+            let orig = text[span_start..span_end]
+            if orig != replacement { changed = true }
+            out.push(replacement)
+            cursor = span_end
+            i += matched_len
+        } else {
+            i += 1
+        }
+    }
+    if !changed { return (text.clone(), false) }
+    out.push(text[cursor..text.len()])
+    (out, true)
+}
+
+/// Applies vocabulary corrections to transcript lines, preserving each changed line's original
+/// ASR output in `raw_text` so it always stays retrievable.
+pub fn apply_vocab_to_lines(mut lines: Vec<TranscriptLine>, vocab: [str]) {
+    if vocab.is_empty() { return }
+    for i in 0u64..lines.len() {
+        let (fixed, changed) = apply_vocab_corrections(lines[i].text, vocab)
+        if changed {
+            if lines[i].raw_text.is_empty() { lines[i].raw_text = lines[i].text.clone() }
+            lines[i].text = fixed
+        }
+    }
+}
+
+/// Shared CLI handler for `recor vocab`.
+pub fn cli_vocab(req: CliReq) -> (u8, str) needs { std.sys.Env, std.sys.Fs } {
+    let sub = if req.sub.is_empty() { "list" } else { req.sub.clone() }
+    let s = load_settings()
+    if sub == "list" {
+        if req.json_out { return (0, pretty_json(VocabReply { vocabulary: s.vocabulary })) }
+        let out = ""
+        for t in s.vocabulary { out.push("$t\n") }
+        return (0, out)
+    }
+    if sub == "add" {
+        if req.arg1.trim().is_empty() { return err_out("usage: recor vocab add \"<term>\"", req.json_out) }
+        let why = add_vocab_term(mut s, req.arg1)
+        if !why.is_empty() { return err_out(why, req.json_out) }
+        if !save_settings(s) { return err_out("couldn't save the settings", req.json_out) }
+        let saved = load_settings()
+        if req.json_out { return (0, pretty_json(VocabReply { vocabulary: saved.vocabulary })) }
+        return (0, "Added ${req.arg1.trim()}\n")
+    }
+    if sub == "remove" {
+        if req.arg1.trim().is_empty() { return err_out("usage: recor vocab remove \"<term>\"", req.json_out) }
+        if !remove_vocab_term(mut s, req.arg1) { return err_out("term '${req.arg1}' not in vocabulary", req.json_out) }
+        if !save_settings(s) { return err_out("couldn't save the settings", req.json_out) }
+        let saved = load_settings()
+        if req.json_out { return (0, pretty_json(VocabReply { vocabulary: saved.vocabulary })) }
+        return (0, "Removed ${req.arg1.trim()}\n")
+    }
+    if sub == "clear" {
+        s.vocabulary = []
+        if !save_settings(s) { return err_out("couldn't save the settings", req.json_out) }
+        if req.json_out { return (0, pretty_json(VocabReply { vocabulary: [] })) }
+        return (0, "Cleared vocabulary\n")
+    }
+    err_out("unknown vocab subcommand '$sub' (use list, add, remove, clear)", req.json_out)
+}

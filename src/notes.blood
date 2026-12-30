@@ -10,6 +10,7 @@ pub struct TranscriptLine {
     pub start_sec: f32 = 0.0f32
     pub end_sec: f32 = 0.0f32
     pub language: str = ""
+    pub raw_text: str = ""       // original ASR wording when vocabulary correction changed `text`
 }
 
 @derive(std.Json)
@@ -388,6 +389,17 @@ pub fn note_transcript_text(note: MeetingNote) -> str {
         out.push("[$ts] ${line.said_by()}${line.text}\n")
     }
     out
+}
+
+/// Returns a display copy of `note` showing original uncorrected ASR wording where available.
+pub fn note_with_raw_text(note: MeetingNote) -> MeetingNote {
+    let copy = note.clone()
+    for i in 0u64..copy.transcript.len() {
+        if !copy.transcript[i].raw_text.is_empty() {
+            copy.transcript[i].text = copy.transcript[i].raw_text.clone()
+        }
+    }
+    copy
 }
 
 pub fn note_to_markdown(note: MeetingNote) -> str {

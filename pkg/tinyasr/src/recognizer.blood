@@ -10,6 +10,7 @@ pub struct Tongue {
     pub code: str
     pub pack: u64
     pub lang: u64
+    pub bias: BiasTrie
 }
 
 pub struct Recognizer {
@@ -36,7 +37,7 @@ pub fn Recognizer.add_language(mut r: Recognizer, code: str, pack_id: str) fails
     for i in 0u64..r.packs.len() {
         if r.pack_ids[i] != pack_id { continue }
         if r.packs[i].find_lang(code) is .Some(lang) {
-            r.tongues.push(Tongue { code: code.clone(), pack: i, lang })
+            r.tongues.push(Tongue { code: code.clone(), pack: i, lang, bias: BiasTrie.empty() })
             return
         }
     }
@@ -46,6 +47,14 @@ pub fn Recognizer.add_language(mut r: Recognizer, code: str, pack_id: str) fails
 pub fn Recognizer.index_of(r: Recognizer, code: str) -> Option<u64> {
     for i in 0u64..r.tongues.len() { if r.tongues[i].code == code { return .Some(i) } }
     .None
+}
+
+/// Builds per-tongue shallow-fusion bias tries from user-configured vocabulary terms.
+pub fn Recognizer.set_vocabulary(mut r: Recognizer, terms: [str]) {
+    for i in 0u64..r.tongues.len() {
+        let g = r.tongues[i]
+        r.tongues[i].bias = r.packs[g.pack].build_bias_trie(g.lang, terms)
+    }
 }
 
 /// TinyLID's probability for each of the recognizer's languages; empty when there is nothing to choose.
