@@ -1057,8 +1057,12 @@ priv fn follow_recording(home: str, rec: Recording) -> Outcome needs { std.sys.E
             ts[ch].push(pcm.view_of())
             let news = false
             while ts[ch].next(r, vad) is .Some(seg) {
-                lines.push(TranscriptLine { speaker: if rec.source.is_empty() { speaker_name(ch) } else { "" }, text: seg.text.clone(), start_sec: seg.start, end_sec: seg.end, language: seg.language.clone() })
-                news = true
+                let echo = ch == REC_MIC && rec.source.is_empty() && size[REC_SYS] > 0
+                    && segment_is_audio_echo(home, id, seg.start, seg.end, seg.text)
+                if !echo {
+                    lines.push(TranscriptLine { speaker: if rec.source.is_empty() { speaker_name(ch) } else { "" }, text: seg.text.clone(), start_sec: seg.start, end_sec: seg.end, language: seg.language.clone() })
+                    news = true
+                }
             }
             if news && growing { show_lines(id, lines.view_of(), ch) }
         }
@@ -1084,7 +1088,11 @@ priv fn follow_recording(home: str, rec: Recording) -> Outcome needs { std.sys.E
             for ch in 0u64..2 {
                 ts[ch].finish()
                 while ts[ch].next(r, vad) is .Some(seg) {
-                    lines.push(TranscriptLine { speaker: if rec.source.is_empty() { speaker_name(ch) } else { "" }, text: seg.text.clone(), start_sec: seg.start, end_sec: seg.end, language: seg.language.clone() })
+                    let echo = ch == REC_MIC && rec.source.is_empty() && size[REC_SYS] > 0
+                        && segment_is_audio_echo(home, id, seg.start, seg.end, seg.text)
+                    if !echo {
+                        lines.push(TranscriptLine { speaker: if rec.source.is_empty() { speaker_name(ch) } else { "" }, text: seg.text.clone(), start_sec: seg.start, end_sec: seg.end, language: seg.language.clone() })
+                    }
                 }
             }
             let spoken = spoken_languages(lines.view_of())

@@ -672,7 +672,7 @@ priv fn execute_cli_req(req: CliReq) -> (u8, str) needs { std.sys.Env, std.sys.F
         if req.sub == "latest" {
             let all = list_notes()
             if all.is_empty() { return err_out("no notes found", req.json_out) }
-            let n = all[0].clone()
+            let n = if req.deduplicate { note_deduplicated(all[0]) } else { all[0].clone() }
             if !req.json_out { return (0, note_to_markdown(n)) }
             return (0, pretty_json(n))
         }
@@ -711,9 +711,10 @@ priv fn execute_cli_req(req: CliReq) -> (u8, str) needs { std.sys.Env, std.sys.F
             return (0, "${n.id}\n")
         }
         if req.sub == "show" || req.sub == "export" {
-            let .Some(n) = load_note(req.arg1) else {
+            let .Some(loaded) = load_note(req.arg1) else {
                 return err_out("note '${req.arg1}' not found", req.json_out)
             }
+            let n = if req.deduplicate { note_deduplicated(loaded) } else { loaded }
             if req.sub == "export" && req.json_out { return (0, pretty_json(ExportReply { id: n.id.clone(), markdown: note_to_markdown(n) })) }
             if !req.json_out { return (0, note_to_markdown(n)) }
             return (0, pretty_json(n))

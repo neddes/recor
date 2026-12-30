@@ -485,3 +485,70 @@ test "call titles extract meeting names, strip browser noise and fall back safel
     let _ = note_call(mut d, "Google Chrome", "Weekly Product Sync")
     assert(d.meeting_title == "Weekly Product Sync")
 }
+
+test "deduplicate_transcript hides overlapping echo but keeps short replies, different overlap and later repeats" {
+    let lines: Vec<TranscriptLine> = [
+        // Real Other line + slightly corrupted overlapping Me echo -> Me should be hidden.
+        TranscriptLine { speaker: "Other", text: "We gaan morgen om tien uur het ontwerp bespreken.", start_sec: 10.0f32, end_sec: 14.5f32 },
+        TranscriptLine { speaker: "Me", text: "Gaan morgen om tien uur ontwerp bespreken.", start_sec: 10.2f32, end_sec: 14.7f32 },
+        // Short reply during Other -> MUST keep.
+        TranscriptLine { speaker: "Other", text: "Ja, oké, dat klinkt heel logisch voor volgende week.", start_sec: 20.0f32, end_sec: 24.0f32 },
+        TranscriptLine { speaker: "Me", text: "Ja, oké.", start_sec: 21.0f32, end_sec: 21.6f32 },
+        // Genuine overlapping speech with different words -> MUST keep.
+        TranscriptLine { speaker: "Other", text: "De factuur voor het eerste kwartaal ligt bij finance.", start_sec: 30.0f32, end_sec: 34.0f32 },
+        TranscriptLine { speaker: "Me", text: "Ik stuur het voorstel vanmiddag naar het hele team.", start_sec: 31.0f32, end_sec: 34.5f32 },
+        // Repeating the same phrase later (no time overlap) -> MUST keep.
+        TranscriptLine { speaker: "Other", text: "Laten we maandag om negen uur afspreken.", start_sec: 40.0f32, end_sec: 43.0f32 },
+        TranscriptLine { speaker: "Me", text: "Laten we maandag om negen uur afspreken.", start_sec: 49.0f32, end_sec: 52.0f32 },
+    ]
+    let out = deduplicate_transcript(lines.view_of())
+    assert(out.len() == 7)
+    assert(out[0].speaker == "Other" && out[0].start_sec == 10.0f32)
+    assert(out[1].speaker == "Other" && out[2].text == "Ja, oké.")
+    assert(out[4].speaker == "Me" && out[4].text.contains("voorstel"))
+    assert(out[6].speaker == "Me" && out[6].start_sec == 49.0f32)
+}
+
+test "is_mic_segment_echo detects delayed and filtered echo while preserving double-talk and clean mic" {
+    // 2.5 seconds of amplitude-modulated pseudo-speech on sys.
+    let n: u64 = 40000
+    let sys = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        let t = i.to_f64() / 16000.0
+        let env = 0.5 + 0.5 * std.f64.sin(2.0 * std.f64.PI * 2.5 * t)
+        let sig = env * (0.30 * std.f64.sin(2.0 * std.f64.PI * 220.0 * t) + 0.15 * std.f64.sin(2.0 * std.f64.PI * 510.0 * t))
+        sys.push(sig.to_f32())
+    }
+    // Pure delayed quieter echo (delay = 960 samples = 60ms, gain = 0.22).
+    let mic_echo = Vec.filled<f32>(n, 0.0f32)
+    for i in 960u64..n { mic_echo[i] = sys[i - 960] * 0.22f32 }
+    assert(is_mic_segment_echo(mic_echo.view_of(), sys.view_of(), 0, "Dit is een langere Nederlandse zin."))
+    // Short utterance (< 3 words) is never dropped even if correlated.
+    assert(!is_mic_segment_echo(mic_echo.view_of(), sys.view_of(), 0, "Ja, oké."))
+
+    // Filtered + two-reflection reverberant echo (low-pass + 55ms + 72ms).
+    let mic_filt = Vec.filled<f32>(n, 0.0f32)
+    let lp = 0.0f32
+    for i in 0u64..n {
+        let e1 = if i >= 880 { sys[i - 880] * 0.20f32 } else { 0.0f32 }
+        let e2 = if i >= 1152 { sys[i - 1152] * 0.07f32 } else { 0.0f32 }
+        lp = 0.65f32 * lp + 0.35f32 * (e1 + e2)
+        mic_filt[i] = lp
+    }
+    assert(is_mic_segment_echo(mic_filt.view_of(), sys.view_of(), 0, "Dit is een langere Nederlandse zin."))
+
+    // Clean mic with silent sys -> never dropped.
+    let silent = Vec.filled<f32>(n, 0.0f32)
+    assert(!is_mic_segment_echo(sys.view_of(), silent.view_of(), 0, "Dit is een langere Nederlandse zin."))
+
+    // Double-talk: independent near-end voice talking over echo -> never dropped.
+    let mic_dt = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        let t = i.to_f64() / 16000.0
+        let env2 = 0.5 + 0.5 * std.f64.cos(2.0 * std.f64.PI * 3.7 * t)
+        let near = env2 * 0.25 * std.f64.sin(2.0 * std.f64.PI * 347.0 * t)
+        let ec = if i >= 960 { sys[i - 960].to_f64() * 0.22 } else { 0.0 }
+        mic_dt.push((near + ec).to_f32())
+    }
+    assert(!is_mic_segment_echo(mic_dt.view_of(), sys.view_of(), 0, "Ik stuur het voorstel vanmiddag door."))
+}
