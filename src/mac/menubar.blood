@@ -106,7 +106,7 @@ priv fn install_main_menu() needs { macui.AppKit } {
 
     let view = macui.new(c"NSMenuItem")
     let v = macui.menu_new(c"View")
-    let tabs = [(c"Notes", c"1"), (c"Enhanced", c"2"), (c"Transcript", c"3")]
+    let tabs = [(c"Transcript", c"1"), (c"Notes", c"2"), (c"Enhanced", c"3")]
     for i in 0u64..3 {
         let it = macui.menu_add(v, tabs[i].0, c"actShowTab:", tabs[i].1)
         macui.call1(it, c"setTag:", i)

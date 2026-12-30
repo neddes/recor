@@ -503,7 +503,7 @@ pub fn run_self_shot(dir: str, as_json: bool) -> (u8, str) needs { std.sys.Env, 
 
     // 1. Main Workspace (Notes view)
     show_workspace()
-    edit_ui() { u => u.active_tab = 0; u.ask_open = false }
+    edit_ui() { u => u.active_tab = TAB_NOTES; u.ask_open = false }
     refresh_workspace()
     macui.pump(0.25)
     let mw = main_window()
@@ -511,7 +511,7 @@ pub fn run_self_shot(dir: str, as_json: bool) -> (u8, str) needs { std.sys.Env, 
 
     // 2. Enhanced Summary view + Ask Recor card open
     edit_ui() { u =>
-        u.active_tab = 1
+        u.active_tab = TAB_ENHANCED
         u.ask_open = true
         u.ask_answer = "Said in your meetings:\n• [Q1 Product & Pricing Sync · 00:22] Me: \"Great, let's lock the fourteen percent margin floor and aim for same-day turnaround on enterprise quotes.\""
     }
@@ -520,7 +520,7 @@ pub fn run_self_shot(dir: str, as_json: bool) -> (u8, str) needs { std.sys.Env, 
     files.push(render_scene_png([mw], std.path.join(out_dir, "02-recor-enhanced-ask.png"), scale))
 
     // 3. Live Transcript view + ⌘K Palette overlay
-    edit_ui() { u => u.active_tab = 2; u.ask_open = false }
+    edit_ui() { u => u.active_tab = TAB_TRANSCRIPT; u.ask_open = false }
     refresh_workspace()
     open_palette()
     macui.pump(0.25)

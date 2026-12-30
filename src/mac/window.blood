@@ -10,10 +10,15 @@ priv const TOP_H: f64 = 48.0
 priv const FOOT_H: f64 = 38.0
 priv const ASK_HINT: str = "Press Return to ask about this meeting and your other notes."
 
+// The views of a note, from left to right.
+pub const TAB_TRANSCRIPT: u64 = 0
+pub const TAB_NOTES: u64 = 1
+pub const TAB_ENHANCED: u64 = 2
+
 // Active UI state stored in a shared box.
 pub struct UiState {
     pub active_note_id: str = ""
-    pub active_tab: u64 = 0     // 0 = Notes, 1 = Enhanced, 2 = Transcript
+    pub active_tab: u64 = TAB_TRANSCRIPT
     pub active_folder: str = "All Notes"
     pub search_query: str = ""
     pub ask_open: bool = false
@@ -22,7 +27,7 @@ pub struct UiState {
     pub enhancing: str = ""        // id of the note being enhanced
     // What the editor shows, and whether the user changed it since it was last saved.
     pub shown_note: str = ""
-    pub shown_tab: u64 = 0
+    pub shown_tab: u64 = TAB_TRANSCRIPT
     pub dirty_title: bool = false
     pub dirty_body: bool = false
     pub unsaved: bool = false      // the last attempt to save it failed
@@ -114,7 +119,7 @@ pub fn rc_wave_draw(this: u64, cmd: u64, dx: f64, dy: f64, dw: f64, dh: f64) {
     }
 }
 
-// ---- Segmented Control View (Notes | Enhanced | Transcript) ----
+// ---- Segmented Control View (Transcript | Notes | Enhanced) ----
 
 @c_fn("rc_seg_draw")
 pub fn rc_seg_draw(this: u64, cmd: u64, dx: f64, dy: f64, dw: f64, dh: f64) {
@@ -139,7 +144,7 @@ pub fn rc_seg_mouse(this: u64, cmd: u64, event: u64) {
             macui.redraw(this)
             let kind = macui.prop(this, c"rcSegKind")
             if kind == 0 {
-                // Main view switcher: 0 = Notes, 1 = Enhanced, 2 = Transcript
+                // Main view switcher: the parts are the tabs, in the same order
                 show_tab(chosen)
             }
         }
@@ -194,17 +199,19 @@ pub fn create_new_note(title: str) -> MeetingNote needs { std.sys.Env, std.sys.F
         macui.notify("Can't save notes")
         return note
     }
-    edit_ui() { u => u.active_tab = 0 }
     open_note(note.id)
+    // there is no transcript yet, and this is where to type
+    edit_ui() { u => u.active_tab = TAB_NOTES }
     note
 }
 
-/// Makes a note the open one. An answer about the one before goes away with it.
+/// Makes a note the open one, on its transcript. An answer about the one before goes away with it.
 pub fn open_note(id: str) needs { macui.AppKit } {
     edit_ui() { u =>
         if u.active_note_id != id {
             u.ask_answer = ""
             u.ask_id += 1
+            u.active_tab = TAB_TRANSCRIPT
         }
         u.active_note_id = id.clone()
     }
@@ -286,9 +293,9 @@ priv fn build_main_window() -> u64 needs { macui.AppKit, RecorSys } {
     let top_line = macui.block_view(top, macui.rect(0.0, 0.0, main_w, 1.0), macui.col_hairline())
     macui.stretch(top_line, macui.GROW_W)
 
-    // Segmented View Switcher: Notes | Enhanced | Transcript
+    // Segmented View Switcher: Transcript | Notes | Enhanced
     let seg = macui.view_new(c"RecorSegment", macui.rect(18.0, 10.0, 246.0, 28.0))
-    macui.set_prop(seg, c"rcSegNames", macui.array([macui.lit(c"Notes"), macui.lit(c"Enhanced"), macui.lit(c"Transcript")]))
+    macui.set_prop(seg, c"rcSegNames", macui.array([macui.lit(c"Transcript"), macui.lit(c"Notes"), macui.lit(c"Enhanced")]))
     macui.set_word(seg, c"rcSegValue", 0)
     macui.set_word(seg, c"rcSegKind", 0)
     macui.add(top, seg)
@@ -480,8 +487,8 @@ pub fn flush_editor_to_disk() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.C
     }
     let saved = update_note(st.shown_note, now_iso()) { n =>
         if st.dirty_title && !title.is_empty() { n.title = title.clone() }
-        if st.dirty_body && st.shown_tab == 0 { n.user_notes = body.clone() }
-        if st.dirty_body && st.shown_tab == 1 { n.enhanced_notes = body.clone() }
+        if st.dirty_body && st.shown_tab == TAB_NOTES { n.user_notes = body.clone() }
+        if st.dirty_body && st.shown_tab == TAB_ENHANCED { n.enhanced_notes = body.clone() }
     }
     edit_ui() { u =>
         if saved { u.dirty_title = false; u.dirty_body = false }
@@ -596,7 +603,7 @@ priv fn transcript_body(note: MeetingNote, aud: AudioRingState) -> str needs { s
 
 priv fn show_body(wc: u64, note: MeetingNote, st: UiState, aud: AudioRingState) needs { std.sys.Env, std.sys.Fs, macui.AppKit } {
     let tv = macui.prop(wc, c"rcTextView")
-    if st.active_tab == 2 {
+    if st.active_tab == TAB_TRANSCRIPT {
         // stay at the end while text comes in, unless the user scrolled up
         let seen = macui.rect_of(tv, c"visibleRect")
         let at_end = seen.max_y() >= macui.bounds(tv).h - 40.0
@@ -605,10 +612,10 @@ priv fn show_body(wc: u64, note: MeetingNote, st: UiState, aud: AudioRingState) 
         if at_end && aud.recording { macui.call1(tv, c"scrollToEndOfDocument:", 0) }
         return
     }
-    let waiting = st.active_tab == 1 && (note.enhanced_notes.is_empty() || st.enhancing == note.id)
+    let waiting = st.active_tab == TAB_ENHANCED && (note.enhanced_notes.is_empty() || st.enhancing == note.id)
     macui.call1(tv, c"setEditable:", if waiting { 0 } else { 1 })
     if !waiting {
-        set_editor(tv, if st.active_tab == 0 { note.user_notes } else { note.enhanced_notes })
+        set_editor(tv, if st.active_tab == TAB_NOTES { note.user_notes } else { note.enhanced_notes })
     } else if st.enhancing == note.id {
         set_editor(tv, "Enhancing…")
     } else if resolve_api_endpoint(load_settings()).0.is_empty() {
@@ -712,7 +719,7 @@ pub fn rc_live_refresh(b: u64) {
             if load_note(st.shown_note) is .Some(note) {
                 let aud = audio_snapshot()
                 show_recorder(wc, note, aud, load_settings())
-                if st.active_tab == 2 && st.shown_tab == 2 { show_body(wc, note, st, aud) }
+                if st.active_tab == TAB_TRANSCRIPT && st.shown_tab == TAB_TRANSCRIPT { show_body(wc, note, st, aud) }
             }
         }
     }
@@ -760,11 +767,11 @@ pub fn enhance_active_note() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mac
     let note = ensure_active_note()
     if ui_state().enhancing == note.id { return }
     if resolve_api_endpoint(load_settings()).0.is_empty() {
-        show_tab(1)
+        show_tab(TAB_ENHANCED)
         show_prefs(2)
         return
     }
-    edit_ui() { u => u.active_tab = 1; u.enhancing = note.id.clone() }
+    edit_ui() { u => u.active_tab = TAB_ENHANCED; u.enhancing = note.id.clone() }
     refresh_workspace()
     in_background(RecorSys.enhance_bg_cb().raw(), macui.ns(note.id))
 }

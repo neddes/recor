@@ -26,9 +26,9 @@ priv fn palette_items() -> Vec<PaletteItem> needs { std.sys.Env, std.sys.Fs, mac
         PaletteItem { title: "Ask Recor", section: "Meeting", sym: c"sparkles", keys: "⌘ J", act: .AskRecor },
         PaletteItem { title: "Copy as Markdown", section: "Meeting", sym: c"doc.on.doc", keys: "⇧ ⌘ C", act: .CopyMd },
         PaletteItem { title: "Show Audio in Finder", section: "Meeting", sym: c"waveform", keys: "", act: .ShowAudio },
-        PaletteItem { title: "View: My Notes", section: "Views & Language", sym: c"note.text", keys: "⌘ 1", act: .TabNotes },
-        PaletteItem { title: "View: Enhanced Summary", section: "Views & Language", sym: c"text.badge.star", keys: "⌘ 2", act: .TabEnhanced },
-        PaletteItem { title: "View: Transcript", section: "Views & Language", sym: c"waveform", keys: "⌘ 3", act: .TabTranscript },
+        PaletteItem { title: "View: Transcript", section: "Views & Language", sym: c"waveform", keys: "⌘ 1", act: .TabTranscript },
+        PaletteItem { title: "View: My Notes", section: "Views & Language", sym: c"note.text", keys: "⌘ 2", act: .TabNotes },
+        PaletteItem { title: "View: Enhanced Summary", section: "Views & Language", sym: c"text.badge.star", keys: "⌘ 3", act: .TabEnhanced },
     ]
     for l in offered_languages(20) {
         items.push(PaletteItem { title: "Language: ${language_name(l)}", section: "Views & Language", sym: c"globe", keys: "", act: .Lang, arg: l.clone() })
@@ -159,9 +159,9 @@ priv fn run_palette_row(p: u64, n: u64) needs { std.sys.Env, std.sys.Fs, std.sys
             enhance_active_note()
         }
         .AskRecor => toggle_ask_panel()
-        .TabNotes => { show_workspace(); show_tab(0) }
-        .TabEnhanced => { show_workspace(); show_tab(1) }
-        .TabTranscript => { show_workspace(); show_tab(2) }
+        .TabNotes => { show_workspace(); show_tab(TAB_NOTES) }
+        .TabEnhanced => { show_workspace(); show_tab(TAB_ENHANCED) }
+        .TabTranscript => { show_workspace(); show_tab(TAB_TRANSCRIPT) }
         .Lang => set_language(item.arg)
         .CopyMd => {
             copy_active_note()

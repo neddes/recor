@@ -172,7 +172,7 @@ pub fn record_new_note(custom_title: str, lang: str) -> str needs { std.sys.Env,
     let aud = audio_snapshot()
     if !aud.recording && !aud.waiting {
         let _ = delete_note(note.id)
-        edit_ui() { u => u.active_note_id = before.clone() }
+        open_note(before)
         show_workspace()
         return ""
     }

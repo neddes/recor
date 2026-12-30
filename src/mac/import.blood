@@ -184,7 +184,7 @@ pub fn rc_show_transcript(b: u64) {
             let aud = audio_snapshot()
             if !aud.recording && !aud.waiting && flush_editor_to_disk() {
                 open_note(macui.text_of(macui.captured(b)))
-                edit_ui() { u => u.active_tab = 2 }
+                edit_ui() { u => u.active_tab = TAB_TRANSCRIPT }
             }
             refresh_workspace()
         }
