@@ -192,3 +192,26 @@ test "the most confident reading wins, and language detection settles ties" {
     let same: [Reading; 2] = [Reading { tongue: 0, confidence: -0.10f32, odds: 0.4f32 }, Reading { tongue: 1, confidence: -0.09f32, odds: 0.4f32 }]
     assert(best_reading(same, 0) == 0)
 }
+
+test "dominant language activates after speech warm-up and prefers dominant tongue without blocking clear switches" {
+    // Before 15 s warm-up: no dominant tongue even at 100% share.
+    assert(dominant_tongue([14.0f32, 0.0f32], 14.0f32).is_none())
+    // At 15 s with 60/40 split: below 70% share, so still none.
+    assert(dominant_tongue([9.0f32, 6.0f32], 15.0f32).is_none())
+    // At 20 s with 15 s Dutch (75% >= 70%): Dutch dominates.
+    assert(dominant_tongue([15.0f32, 5.0f32], 20.0f32) is .Some(0))
+    // Works for any index (e.g. tongue 2).
+    assert(dominant_tongue([2.0f32, 1.0f32, 17.0f32], 20.0f32) is .Some(2))
+
+    // Cheap TinyLID switch trigger ignores weak/ambiguous flips, catches strong relative ones.
+    assert(!lid_signals_switch([0.45f32, 0.55f32], 0))
+    assert(!lid_signals_switch([0.30f32, 0.60f32], 0))
+    assert(lid_signals_switch([0.10f32, 0.85f32], 0))
+    assert(lid_signals_switch([0.02f32, 0.45f32], 0))
+
+    // Stray borderline sentence stays with dominant tongue 0; clear switch to tongue 1 wins.
+    let stray: [Reading; 2] = [Reading { tongue: 0, confidence: -0.22f32, odds: 0.35f32 }, Reading { tongue: 1, confidence: -0.18f32, odds: 0.60f32 }]
+    assert(best_reading_with_dominant(stray, 0, .Some(0)) == 0)
+    let genuine: [Reading; 2] = [Reading { tongue: 0, confidence: -0.45f32, odds: 0.05f32 }, Reading { tongue: 1, confidence: -0.10f32, odds: 0.92f32 }]
+    assert(best_reading_with_dominant(genuine, 0, .Some(0)) == 1)
+}

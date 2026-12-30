@@ -203,6 +203,8 @@ priv fn app_request(req: CliReq) -> (u8, str) needs { std.sys.Env, std.sys.Fs, s
         let cur = audio_snapshot()
         if cur.recording { return err_out("already recording into ${cur.active_note_id}", req.json_out) }
         if cur.waiting { return err_out("still waiting for the microphone permission", req.json_out) }
+        let why_lang = validate_lang_arg(recor_home(), req.lang)
+        if !why_lang.is_empty() { return err_out(why_lang, req.json_out) }
         let id = record_new_note(req.arg1, req.lang)
         let aud = audio_snapshot()
         if id.is_empty() { return err_out(aud.last_error, req.json_out) }
@@ -368,9 +370,8 @@ priv fn cli_import(req: CliReq) -> (u8, str) needs { std.sys.Stdio, std.sys.Env,
     if !req.arg2.is_empty() { return err_out("one file at a time (for a title use --title)", req.json_out) }
     let home = recor_home()
     clear_cut_off_imports(home)
-    if !req.lang.is_empty() && req.lang != "auto" && !installed_languages(home).contains(req.lang) {
-        return err_out("no installed speech model for '${req.lang}' (see `recor models list`)", req.json_out)
-    }
+    let why_lang = validate_lang_arg(home, req.lang)
+    if !why_lang.is_empty() { return err_out(why_lang, req.json_out) }
     let got = import_audio(new_recording_id(), ImportReq { path: req.arg1.clone(), title: req.title.clone(), lang: req.lang.clone() }) catch { NotImported { why } => return err_out(why, req.json_out) }
     let running = ask_app(CliReq { cmd: "refresh" }) is .Some(_)
     if req.no_wait {
@@ -609,6 +610,8 @@ pub fn run_self_shot(dir: str, as_json: bool) -> (u8, str) needs { std.sys.Env, 
 priv fn transcribe_file(req: CliReq, path: str, s: Settings) -> (u8, str) needs { std.sys.Env, std.sys.Fs, macui.AppKit, tinyasr.Blas } {
     let home = recor_home()
     let lang = if req.lang.is_empty() { s.language.clone() } else { req.lang.clone() }
+    let why_lang = validate_lang_arg(home, lang)
+    if !why_lang.is_empty() { return err_out(why_lang, req.json_out) }
     let auto = lang == "auto"
     let vad = load_vad(home) catch { tinyasr.ModelError { msg } => return err_out(msg, req.json_out) }
     if auto {

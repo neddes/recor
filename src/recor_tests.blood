@@ -552,3 +552,23 @@ test "is_mic_segment_echo detects delayed and filtered echo while preserving dou
     }
     assert(!is_mic_segment_echo(mic_dt.view_of(), sys.view_of(), 0, "Ik stuur het voorstel vanmiddag door."))
 }
+
+test "config set validates language, booleans, beam width and template" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all(models_dir("/h"))?
+            std.sys.write_text(model_file_path("/h", "nl-sv-no-da-is-af"), "x")?
+            let s = default_settings("/h")
+            assert(apply_config_set("/h", mut s, "language", "nl").is_empty())
+            assert(s.language == "nl" && s.model_pack == "nl-sv-no-da-is-af")
+            assert(!apply_config_set("/h", mut s, "language", "ja").is_empty())
+            assert(apply_config_set("/h", mut s, "language", "auto").is_empty())
+            assert(apply_config_set("/h", mut s, "mixed_languages", "false").is_empty() && !s.mixed_languages)
+            assert(!apply_config_set("/h", mut s, "mixed_languages", "maybe").is_empty())
+            assert(apply_config_set("/h", mut s, "beam_width", "2").is_empty() && s.beam_width == 2)
+            assert(!apply_config_set("/h", mut s, "beam_width", "9").is_empty())
+            assert(apply_config_set("/h", mut s, "default_template", "customer").is_empty() && s.default_template == "customer")
+            assert(!apply_config_set("/h", mut s, "unknown_key", "1").is_empty())
+        }
+    }
+}

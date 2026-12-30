@@ -74,6 +74,10 @@ pub fn confidence(toks: [Token]) -> f32 {
 pub const SURE: f32 = -0.15f32
 priv const ODDS_WEIGHT: f32 = 0.05f32
 priv const STAY: f32 = 0.03f32
+pub const DOMINANT_WARMUP_SEC: f32 = 15.0f32
+pub const DOMINANT_SHARE: f32 = 0.70f32
+pub const DOMINANT_BONUS: f32 = 0.08f32
+pub const SWITCH_SUSTAIN_SEC: f32 = 8.0f32
 
 /// One language's reading of a sentence.
 @derive(Copy)
@@ -83,19 +87,48 @@ pub struct Reading {
     pub odds: f32
 }
 
+/// Returns the dominant tongue index once at least `DOMINANT_WARMUP_SEC` of speech has been
+/// transcribed and one language accounts for at least `DOMINANT_SHARE` (70%) of speech time.
+pub fn dominant_tongue(speech_sec: [f32], total_sec: f32) -> Option<u64> {
+    if total_sec < DOMINANT_WARMUP_SEC || speech_sec.is_empty() { return .None }
+    let best: u64 = 0
+    for i in 1u64..speech_sec.len() {
+        if speech_sec[i] > speech_sec[best] { best = i }
+    }
+    if speech_sec[best] / total_sec >= DOMINANT_SHARE { .Some(best) } else { .None }
+}
+
+/// True when TinyLID's odds (over the active recognizer languages) strongly indicate switching
+/// away from the dominant tongue `dom`. Uses relative share because TinyLID normalizes over 78 languages.
+pub fn lid_signals_switch(odds: [f32], dom: u64) -> bool {
+    if odds.len() < 2 || dom >= odds.len() { return false }
+    let likely = largest(odds)
+    if likely == dom { return false }
+    let sum = 0.0f32
+    for p in odds { sum += p }
+    if sum <= 0.01f32 { return false }
+    let share = odds[likely] / sum
+    share >= 0.72f32 && odds[likely] > 2.5f32 * std.f32.max(odds[dom], 0.005f32)
+}
+
 /// The index of the best reading. The language spoken so far gets a small head start, so a "yes" or "OK"
-/// doesn't change it.
-pub fn best_reading(all: [Reading], current: u64) -> u64 {
+/// doesn't change it; an established dominant language gets an additional preference bonus.
+pub fn best_reading_with_dominant(all: [Reading], current: u64, dominant: Option<u64>) -> u64 {
     let best: u64 = 0
     let top = -1000.0f32
     for i in 0u64..all.len() {
         let c = all[i]
         let score = c.confidence + ODDS_WEIGHT * std.f32.ln(std.f32.max(c.odds, 0.001f32))
         if c.tongue == current { score += STAY }
+        if dominant is .Some(d) && c.tongue == d { score += DOMINANT_BONUS }
         if score > top {
             top = score
             best = i
         }
     }
     best
+}
+
+pub fn best_reading(all: [Reading], current: u64) -> u64 {
+    best_reading_with_dominant(all, current, .None)
 }

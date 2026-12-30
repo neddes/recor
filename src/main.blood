@@ -48,10 +48,29 @@ pub fn main() -> u8 {
         }
         if req.cmd == "config" {
             let sub = if req.sub.is_empty() { "get" } else { req.sub.clone() }
-            if sub != "get" && sub != "reset" {
-                let (code, body) = err_out("unknown config subcommand '$sub' (use get, reset)", req.json_out)
+            if sub != "get" && sub != "reset" && sub != "set" {
+                let (code, body) = err_out("unknown config subcommand '$sub' (use get, set, reset)", req.json_out)
                 let _ = write_stdout(body)
                 return code
+            }
+            if sub == "set" {
+                if req.arg1.is_empty() || req.arg2.is_empty() {
+                    let (code, body) = err_out("usage: recor config set <key> <value>", req.json_out)
+                    let _ = write_stdout(body)
+                    return code
+                }
+                let s = load_settings()
+                let why = apply_config_set(recor_home(), mut s, req.arg1, req.arg2)
+                if !why.is_empty() {
+                    let (code, body) = err_out(why, req.json_out)
+                    let _ = write_stdout(body)
+                    return code
+                }
+                if !save_settings(s) {
+                    let (code, body) = err_out("couldn't save the settings", req.json_out)
+                    let _ = write_stdout(body)
+                    return code
+                }
             }
             if sub == "reset" && !save_settings(default_settings(recor_home())) {
                 let (code, body) = err_out("couldn't save the settings", req.json_out)

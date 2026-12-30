@@ -35,6 +35,10 @@ pub struct Transcriber {
     asked_to: u64
     ended: bool
     eof: bool
+    lang_speech: Vec<f32>               // transcribed voiced speech seconds per tongue
+    total_speech: f32
+    switch_tongue: u64
+    switch_streak: f32
     pub voiced: u64
 }
 
@@ -42,8 +46,44 @@ pub struct Transcriber {
 pub fn Transcriber.new(first: u64, beam: u64) -> Transcriber {
     Transcriber {
         cur: first, beam: std.num.max(1u64, beam), audio: [], vf: [], base: 0, vst: VadState.new(),
-        vad_in: false, vad_done: 0, open0: 0, ctx: 0, said_to: 0, asked_to: 0, ended: true, eof: false, voiced: 0,
+        vad_in: false, vad_done: 0, open0: 0, ctx: 0, said_to: 0, asked_to: 0, ended: true, eof: false,
+        lang_speech: [], total_speech: 0.0f32, switch_tongue: first, switch_streak: 0.0f32, voiced: 0,
     }
+}
+
+priv fn Transcriber.dominant(t: Transcriber) -> Option<u64> {
+    dominant_tongue(t.lang_speech.view_of(), t.total_speech)
+}
+
+/// Tracks voiced speech duration per language and adapts when a sustained switch occurs.
+priv fn Transcriber.record_speech(mut t: Transcriber, tongue: u64, sec: f32, n_tongues: u64) {
+    if sec <= 0.0f32 || n_tongues < 2 || tongue >= n_tongues { return }
+    if t.lang_speech.len() < n_tongues {
+        t.lang_speech.reserve(n_tongues - t.lang_speech.len())
+        while t.lang_speech.len() < n_tongues { t.lang_speech.push(0.0f32) }
+    }
+    let dom = t.dominant()
+    if dom is .Some(d) && tongue != d {
+        if t.switch_tongue == tongue {
+            t.switch_streak += sec
+        } else {
+            t.switch_tongue = tongue
+            t.switch_streak = sec
+        }
+        if t.switch_streak >= SWITCH_SUSTAIN_SEC {
+            // Genuine sustained switch: rebase history so the new language can take over smoothly.
+            for i in 0u64..t.lang_speech.len() { t.lang_speech[i] = 0.0f32 }
+            t.lang_speech[tongue] = t.switch_streak
+            t.total_speech = t.switch_streak
+            t.switch_streak = 0.0f32
+            return
+        }
+    } else {
+        t.switch_streak = 0.0f32
+        t.switch_tongue = tongue
+    }
+    t.lang_speech[tongue] += sec
+    t.total_speech += sec
 }
 
 pub fn Transcriber.push(mut t: Transcriber, pcm: [f32]) {
@@ -220,21 +260,46 @@ priv fn Transcriber.read(mut t: Transcriber, r: Recognizer, a: u64, b: u64) -> V
     let (x, map) = t.squeeze(a, b, true)
     let odds = r.language_odds(x.view_of())
     if odds.is_empty() { return t.read_in(r, t.cur, x.view_of(), map.view_of()).0 }
+
+    let dom = t.dominant()
     let likely = largest(odds.view_of())
-    let (first, sure) = t.read_in(r, likely, x.view_of(), map.view_of())
-    if sure > SURE {
-        t.cur = likely
+
+    // Once one language clearly dominates (>= 70% of speech after warm-up), decode only that
+    // language unless cheap TinyLID odds strongly signal a switch (or decoding fails badly).
+    if dom is .Some(d) && !lid_signals_switch(odds.view_of(), d) {
+        let (ws, sure) = t.read_in(r, d, x.view_of(), map.view_of())
+        if !ws.is_empty() && (sure > -0.55f32 || odds[likely] < 0.45f32) {
+            t.cur = d
+            return ws
+        }
+        let texts: Vec<Vec<Word>> = [ws]
+        let all: Vec<Reading> = [Reading { tongue: d, confidence: sure, odds: odds[d] }]
+        for k in 0u64..r.tongues.len() {
+            if k == d { continue }
+            let (kws, conf) = t.read_in(r, k, x.view_of(), map.view_of())
+            texts.push(kws)
+            all.push(Reading { tongue: k, confidence: conf, odds: odds[k] })
+        }
+        let best = best_reading_with_dominant(all.view_of(), t.cur, dom)
+        if !texts[best].is_empty() { t.cur = all[best].tongue }
+        return texts[best].clone()
+    }
+
+    let first_tongue = if dom is .Some(d) { d } else { likely }
+    let (first, sure) = t.read_in(r, first_tongue, x.view_of(), map.view_of())
+    if dom.is_none() && sure > SURE {
+        t.cur = first_tongue
         return first
     }
     let texts: Vec<Vec<Word>> = [first]
-    let all: Vec<Reading> = [Reading { tongue: likely, confidence: sure, odds: odds[likely] }]
+    let all: Vec<Reading> = [Reading { tongue: first_tongue, confidence: sure, odds: odds[first_tongue] }]
     for k in 0u64..r.tongues.len() {
-        if k == likely { continue }
+        if k == first_tongue { continue }
         let (ws, conf) = t.read_in(r, k, x.view_of(), map.view_of())
         texts.push(ws)
         all.push(Reading { tongue: k, confidence: conf, odds: odds[k] })
     }
-    let best = best_reading(all.view_of(), t.cur)
+    let best = best_reading_with_dominant(all.view_of(), t.cur, dom)
     if !texts[best].is_empty() { t.cur = all[best].tongue }
     texts[best].clone()
 }
@@ -246,7 +311,8 @@ priv fn Transcriber.voiced_between(t: Transcriber, a: u64, b: u64) -> u64 {
 }
 
 /// Over a long piece the models sometimes write nothing for a whole sentence they do write when they hear
-/// it by itself. Where a second of speech has no words, decodes that stretch again on its own.
+/// it by itself. Where a second of speech has no words, decodes that stretch again in the same language so
+/// words from another model are never silently stamped with `spoken`'s language tag.
 priv fn Transcriber.fill_holes(mut t: Transcriber, r: Recognizer, move ws: Vec<Word>, a: u64, b: u64) -> Vec<Word> needs { Blas } {
     let out: Vec<Word> = []
     let from = std.num.max(a, t.open0)
@@ -255,7 +321,9 @@ priv fn Transcriber.fill_holes(mut t: Transcriber, r: Recognizer, move ws: Vec<W
         let to = if i < ws.len() { std.num.min(b, (std.f32.max(ws[i].start, 0.0f32) / 0.04f32).to_u64()) } else { b }
         if to > from && t.voiced_between(from, to) >= HOLE {
             // the pause next to the hole belongs to it; the word before may still sound at its start
-            for w in t.read(r, from, to) { if token_time(w) >= from.to_f32() * 0.04f32 { out.push(w.clone()) } }
+            let (hx, hmap) = t.squeeze(from, to, true)
+            let hole_ws = if ws.is_empty() { t.read(r, from, to) } else { t.read_in(r, spoken, hx.view_of(), hmap.view_of()).0 }
+            for w in hole_ws { if token_time(w) >= from.to_f32() * 0.04f32 { out.push(w.clone()) } }
         }
         if i < ws.len() {
             out.push(ws[i].clone())
@@ -270,26 +338,35 @@ priv fn Transcriber.fill_holes(mut t: Transcriber, r: Recognizer, move ws: Vec<W
 /// before. Without one: `.None`.
 priv fn Transcriber.language_change(t: Transcriber, r: Recognizer, first: u64, b: u64) -> Option<u64> needs { Blas } {
     if r.tongues.len() < 2 { return .None }
-    let before = r.tongues.len()
+    // Collect breath groups first so single-breath sentences pay zero TinyLID cost.
+    let groups: Vec<(u64, u64)> = []
     let i = first
     while i < b {
-        // a run of speech, up to the next pause
         let end = i
         let quiet: u64 = 0
         while end < b && quiet < BREATH {
             quiet = if t.voiced_at(end) { 0u64 } else { quiet + 1 }
             end += 1
         }
-        if t.voiced_between(i, end) >= 20 {
-            let (x, _) = t.squeeze(i, end, true)
-            let odds = r.language_odds(x.view_of())
-            if odds.is_empty() { return .None }
-            let k = largest(odds.view_of())
-            if before < odds.len() && k != before && odds[k] > 1.5f32 * odds[before] { return .Some(i) }
-            before = k
-        }
+        if t.voiced_between(i, end) >= 20 { groups.push((i, end)) }
         i = end
         while i < b && !t.voiced_at(i) { i += 1 }
+    }
+    if groups.len() < 2 { return .None }
+
+    let dom = t.dominant()
+    let ratio = if dom.is_some() { 3.0f32 } else { 1.5f32 }
+    let before = r.tongues.len()
+    for grp in groups {
+        let (x, _) = t.squeeze(grp.0, grp.1, true)
+        let odds = r.language_odds(x.view_of())
+        if odds.is_empty() { return .None }
+        let k = largest(odds.view_of())
+        let sum = 0.0f32
+        for p in odds { sum += p }
+        let strong = if dom.is_some() { sum > 0.01f32 && odds[k] / sum >= 0.72f32 } else { true }
+        if before < odds.len() && k != before && strong && odds[k] > ratio * odds[before] { return .Some(grp.0) }
+        before = k
     }
     .None
 }
@@ -392,6 +469,7 @@ pub fn Transcriber.next(mut t: Transcriber, r: Recognizer, vad: Vad) -> Option<S
         if ws.len() > keep { ws.truncate(keep) }
 
         let was_ended = t.ended
+        let seg_voiced_sec = t.voiced_between(std.num.max(a, t.open0), next).to_f32() * 0.04f32
         t.open0 = std.num.max(next, t.open0 + 1)
         t.ctx = ctx
         t.asked_to = 0
@@ -399,6 +477,7 @@ pub fn Transcriber.next(mut t: Transcriber, r: Recognizer, vad: Vad) -> Option<S
             t.drop_old()
             continue
         }
+        t.record_speech(t.cur, seg_voiced_sec, r.tongues.len())
         let last = ws.len() - 1
         if was_ended { ws[0].text = cap_first(ws[0].text) }
         t.ended = is_sentence_end(ws[last].text, marks.ends)

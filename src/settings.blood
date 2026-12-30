@@ -138,6 +138,60 @@ pub fn save_settings(s: Settings) -> bool needs { std.sys.Env, std.sys.Fs } {
     write_text_atomic(settings_path(home), pretty)
 }
 
+priv fn parse_bool_setting(v: str) -> Option<bool> {
+    let low = std.text.lower(v.trim())
+    if low == "true" || low == "1" || low == "yes" || low == "on" { return .Some(true) }
+    if low == "false" || low == "0" || low == "no" || low == "off" { return .Some(false) }
+    .None
+}
+
+/// Validates a `--lang` argument against installed models (`""` and `"auto"` are always allowed).
+pub fn validate_lang_arg(home: str, lang: str) -> str needs { std.sys.Fs } {
+    if lang.is_empty() || lang == "auto" { return "" }
+    if installed_languages(home).contains(lang) { return "" }
+    "no installed speech model for '$lang' (see `recor models list`)"
+}
+
+/// Updates one setting key from the CLI. Returns "" on success, or an error message.
+pub fn apply_config_set(home: str, mut s: Settings, key: str, value: str) -> str needs { std.sys.Fs } {
+    let v = value.trim()
+    if key == "language" {
+        let why = validate_lang_arg(home, v)
+        if !why.is_empty() { return why }
+        s.language = v.clone()
+        s.model_pack = pack_for_language(v)
+        return ""
+    }
+    if key == "mixed_languages" {
+        let .Some(b) = parse_bool_setting(v) else { return "mixed_languages must be true or false" }
+        s.mixed_languages = b
+        return ""
+    }
+    if key == "detect_meetings" {
+        let .Some(b) = parse_bool_setting(v) else { return "detect_meetings must be true or false" }
+        s.detect_meetings = b
+        return ""
+    }
+    if key == "auto_enhance_on_stop" {
+        let .Some(b) = parse_bool_setting(v) else { return "auto_enhance_on_stop must be true or false" }
+        s.auto_enhance_on_stop = b
+        return ""
+    }
+    if key == "beam_width" {
+        let n: Option<u64> = try std.num.parse_u64(v)
+        let b = n ?? 0u64
+        if b < 1 || b > 8 { return "beam_width must be an integer from 1 to 8" }
+        s.beam_width = b.to_u32()
+        return ""
+    }
+    if key == "default_template" {
+        if find_template(v).id != v { return "unknown template '$v'" }
+        s.default_template = v.clone()
+        return ""
+    }
+    "unknown config key '$key' (use language, mixed_languages, beam_width, default_template, detect_meetings, auto_enhance_on_stop)"
+}
+
 /// Lists languages supported by currently installed TinyASR model packs.
 pub fn installed_languages(home: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
