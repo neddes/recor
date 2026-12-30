@@ -108,41 +108,229 @@ pub fn call_app(bundle: str) -> Option<(str, str, bool)> {
     .None
 }
 
-/// The meeting service in a browser window's title, or "".
-pub fn meeting_in_title(title: str) -> str {
-    let low = std.text.lower(title)
-    if low.starts_with("meet - ") || low.starts_with("meet – ") || low.contains("google meet") { return "Google Meet" }
-    if low.contains("zoom meeting") || low.contains("zoom workplace") { return "Zoom Meeting" }
-    if low.contains("microsoft teams") { return "Microsoft Teams" }
-    if low.contains("huddle") { return "Slack Huddle" }
-    if low.contains("whereby") { return "Whereby Call" }
-    if low.contains("riverside") { return "Riverside Call" }
-    if low.contains("cal video") { return "Cal.com Call" }
-    ""
+/// Strips trailing browser/profile noise and leading unread counters from a window title.
+priv fn strip_browser_noise(raw: str) -> (str, bool) {
+    let s = raw.trim()
+    let has_audio = false
+    // Leading notification counter like "(3) Meet - ..."
+    if s.starts_with("(") {
+        let close: u64 = 0
+        for i in 1u64..std.num.min(6u64, s.len()) {
+            let c = s.byte(i)
+            if c == 41 { close = i; break }
+            if c < 48 || c > 57 { break }
+        }
+        if close > 1 && close + 1 < s.len() && s.byte(close + 1) == 32 {
+            s = s[close + 2..s.len()].trim()
+        }
+    }
+    let audio_tags: [str; 4] = [" - Audio playing", " (Audio playing)", " – Audio playing", " 🔊"]
+    for tag in audio_tags {
+        if s.ends_with(tag) {
+            s = s[0..s.len() - tag.len()].trim()
+            has_audio = true
+        }
+    }
+    // Strip browser name (and optional trailing profile like " - Google Chrome - Work").
+    let browsers: [str; 12] = [
+        " - Google Chrome", " – Google Chrome", " — Google Chrome",
+        " - Safari", " - Arc", " - Dia", " - Brave", " - Brave Browser",
+        " - Microsoft Edge", " - Mozilla Firefox", " — Mozilla Firefox", " - Vivaldi",
+    ]
+    for b in browsers {
+        let low = std.text.lower(s)
+        let bl = std.text.lower(b)
+        if low.ends_with(bl) {
+            s = s[0..s.len() - b.len()].trim()
+        } else {
+            let parts = s.split(b)
+            if parts.len() >= 2 && !parts[0].trim().is_empty() {
+                s = parts[0].trim()
+            }
+        }
+    }
+    for tag in audio_tags {
+        if s.ends_with(tag) {
+            s = s[0..s.len() - tag.len()].trim()
+            has_audio = true
+        }
+    }
+    (s, has_audio)
 }
 
-/// What a browser's windows are titled. Needs the Screen Recording permission; without it there is nothing.
-priv fn meeting_in_windows(owner: str) -> str needs { macui.AppKit, RecorSys } {
+/// True for a Google Meet room code like "abc-defg-hij".
+priv fn is_meet_code(s: str) -> bool {
+    let parts = s.trim().split("-")
+    if parts.len() != 3 { return false }
+    if parts[0].len() != 3 || parts[1].len() != 4 || parts[2].len() != 3 { return false }
+    for p in parts {
+        for i in 0u64..p.len() {
+            let c = p.byte(i)
+            if !(c >= 97 && c <= 122) && !(c >= 65 && c <= 90) { return false }
+        }
+    }
+    true
+}
+
+priv fn is_generic_title(low: str) -> bool {
+    let bad: [str; 16] = [
+        "", "meet", "google meet", "zoom", "zoom meeting", "zoom workplace", "microsoft teams",
+        "teams", "slack", "huddle", "new tab", "settings", "calendar", "activity", "chat", "notifications",
+    ]
+    for b in bad { if low == b { return true } }
+    false
+}
+
+/// Extracts `(priority, title)` from one cleaned window title.
+/// Priority 3 = named meeting in a known service, 2 = known service name, 1 = explicit call indicator, 0 = none.
+priv fn classify_window_title(raw: str) -> (u64, str) {
+    let (clean, has_audio) = strip_browser_noise(raw)
+    if clean.is_empty() { return (0, "") }
+    let low = std.text.lower(clean)
+
+    // Google Meet: "Meet - Weekly Sync" / "Weekly Sync - Google Meet"
+    if low.starts_with("meet - ") || low.starts_with("meet – ") {
+        let rest = if low.starts_with("meet - ") { clean[7..clean.len()].trim() } else { clean[9..clean.len()].trim() }
+        if !rest.is_empty() && !is_meet_code(rest) && !is_generic_title(std.text.lower(rest)) {
+            return (3, rest)
+        }
+        return (2, "Google Meet")
+    }
+    if low.contains("google meet") {
+        let before = clean.split(" - ")[0].trim()
+        let bl = std.text.lower(before)
+        if !before.is_empty() && !bl.contains("google meet") && !is_meet_code(before) && !is_generic_title(bl) {
+            return (3, before)
+        }
+        return (2, "Google Meet")
+    }
+
+    // Microsoft Teams: "Q2 Planning | Microsoft Teams" / "Meeting | Q2 Planning | Microsoft Teams"
+    if low.contains("microsoft teams") {
+        let parts = clean.split("|")
+        for p in parts {
+            let t = p.trim()
+            let tl = std.text.lower(t)
+            if !tl.contains("microsoft teams") && tl != "meeting" && !is_generic_title(tl) {
+                return (3, t)
+            }
+        }
+        return (2, "Microsoft Teams")
+    }
+
+    // Zoom
+    if low.contains("zoom meeting") || low.contains("zoom workplace") || low.ends_with(" - zoom") {
+        let stripped = clean.replace(" - Zoom Workplace", "").replace(" - Zoom Meeting", "").replace(" - Zoom", "").replace("Zoom Meeting - ", "").trim()
+        if !is_generic_title(std.text.lower(stripped)) { return (3, stripped) }
+        return (2, "Zoom Meeting")
+    }
+
+    // Slack Huddle
+    if low.contains("huddle") {
+        let stripped = clean.replace(" - Slack", "").replace("Huddle - ", "").replace(" - Huddle", "").trim()
+        if !is_generic_title(std.text.lower(stripped)) && !std.text.lower(stripped).contains("huddle") {
+            return (3, "Slack Huddle - $stripped")
+        }
+        return (2, "Slack Huddle")
+    }
+
+    // Other browser/desktop call services
+    let services: [(str, str); 8] = [
+        ("whereby", "Whereby Call"),
+        ("riverside", "Riverside Call"),
+        ("cal video", "Cal.com Call"),
+        ("jitsi meet", "Jitsi Meet"),
+        ("webex", "Webex Meeting"),
+        ("discord", "Discord Call"),
+        ("around", "Around Call"),
+        ("bigbluebutton", "BigBlueButton"),
+    ]
+    for sv in services {
+        if low.contains(sv.0) {
+            let first = clean.split(" | ")[0].split(" - ")[0].trim()
+            let fl = std.text.lower(first)
+            if !is_generic_title(fl) && !fl.contains(sv.0) { return (3, first) }
+            return (2, sv.1.clone())
+        }
+    }
+
+    // Browser tab explicitly playing audio or clearly titled as a call/meeting (skip generic docs/mail).
+    let skip_apps: [str; 5] = ["google docs", "gmail", "inbox", "youtube", "spotify"]
+    for sk in skip_apps { if low.contains(sk) { return (0, "") } }
+    let call_words: [str; 8] = ["call", "meeting", "standup", "conference", "webinar", "gesprek", "vergadering", "interview"]
+    let looks_call = has_audio
+    for w in call_words { if low.contains(w) { looks_call = true } }
+    if looks_call && !is_generic_title(low) {
+        let capped = if clean.len() > 80 { clean[0..80].trim() } else { clean }
+        return (1, capped)
+    }
+    (0, "")
+}
+
+/// The meeting title in a browser window's title, or "".
+pub fn meeting_in_title(title: str) -> str {
+    let (prio, name) = classify_window_title(title)
+    if prio >= 2 { name } else { "" }
+}
+
+/// Picks the best call title from an app's window titles, falling back to `fallback` when none is useful.
+pub fn best_call_title(window_titles: [str], fallback: str) -> str {
+    let best_prio: u64 = 0
+    let best_name = ""
+    for raw in window_titles {
+        let (prio, name) = classify_window_title(raw)
+        if prio >= 2 {
+            let m = meeting_in_title(raw)
+            if prio > best_prio && !m.is_empty() {
+                best_prio = prio
+                best_name = m
+            }
+        } else if prio > best_prio && !name.is_empty() {
+            best_prio = prio
+            best_name = name
+        }
+    }
+    if best_name.is_empty() { fallback.clone() } else { best_name }
+}
+
+priv fn owner_matches_app(owner: str, app: str) -> bool {
+    if owner == app { return true }
+    let ol = std.text.lower(owner)
+    let al = std.text.lower(app)
+    if al == "zoom" && (ol == "zoom.us" || ol.contains("zoom")) { return true }
+    if al == "teams" && ol.contains("teams") { return true }
+    ol == al
+}
+
+/// Inspects an app's normal windows without asking for any new permission.
+/// Without Screen Recording permission macOS omits window titles and this falls back cleanly.
+priv fn meeting_in_windows(owner: str, fallback: str) -> str needs { macui.AppKit, RecorSys } {
+    if !RecorSys.can_capture_screen() { return "" }
     // kCGWindowListOptionAll: the call may be on another space or behind other windows
     let list = RecorSys.cg_window_list(0, 0)
     if list == 0 { return "" }
-    let found = ""
+    let titles: Vec<str> = []
     for i in 0u64..macui.count(list) {
         let d = macui.at(list, i)
-        if macui.text_of(macui.msg1(d, c"objectForKey:", macui.lit(c"kCGWindowOwnerName"))) != owner { continue }
-        found = meeting_in_title(macui.text_of(macui.msg1(d, c"objectForKey:", macui.lit(c"kCGWindowName"))))
-        if !found.is_empty() { break }
+        let layer_obj = macui.msg1(d, c"objectForKey:", macui.lit(c"kCGWindowLayer"))
+        if layer_obj != 0 && macui.msg(layer_obj, c"longValue") != 0 { continue }
+        let win_owner = macui.text_of(macui.msg1(d, c"objectForKey:", macui.lit(c"kCGWindowOwnerName")))
+        if !owner_matches_app(win_owner, owner) { continue }
+        let name = macui.text_of(macui.msg1(d, c"objectForKey:", macui.lit(c"kCGWindowName"))).trim()
+        if !name.is_empty() { titles.push(name) }
     }
     macui.AppKit.cf_release(list)
-    found
+    if titles.is_empty() { return "" }
+    let picked = best_call_title(titles.view_of(), "")
+    if picked.is_empty() { fallback.clone() } else { picked }
 }
 
 /// The call in progress as (app, title), or `.None`.
 pub fn current_call() -> Option<(str, str)> needs { macui.AppKit, RecorSys } {
     for bundle in mic_users() {
         if call_app(bundle) is .Some(hit) {
-            let (app, title, browser) = hit
-            let better = if browser { meeting_in_windows(app) } else { "" }
+            let (app, title, _) = hit
+            let better = meeting_in_windows(app, title)
             return .Some((app, if better.is_empty() { title } else { better }))
         }
     }
@@ -159,6 +347,8 @@ pub fn record_new_note(custom_title: str, lang: str) -> str needs { std.sys.Env,
         custom_title.clone()
     } else if (st.active || st.manual_prompt) && !st.meeting_title.is_empty() {
         st.meeting_title.clone()
+    } else if current_call() is .Some(live) && !live.1.is_empty() {
+        live.1.clone()
     } else {
         "Meeting"
     }
@@ -203,6 +393,11 @@ pub fn dismiss_current_call() needs { macui.AppKit, RecorSys } {
 pub fn note_call(mut d: MeetingDetectState, app: str, title: str) -> bool {
     if app == d.app_name {
         d.streak = 0
+        // Keep the title fresh if a browser tab finishes loading its meeting name.
+        if !app.is_empty() && !title.is_empty() && title != d.meeting_title {
+            let generic_new = title.starts_with("Call in ")
+            if !generic_new || d.meeting_title.is_empty() { d.meeting_title = title.clone() }
+        }
         // no call, twice in a row: whatever was dismissed is over
         if !app.is_empty() || d.dismissed.is_empty() { d.idle = 0; return false }
         d.idle += 1

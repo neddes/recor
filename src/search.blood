@@ -1,0 +1,461 @@
+namespace recor
+
+// Note discovery helpers: date filtering and fuzzy search across titles, notes, enhanced notes and transcripts.
+// Tolerates phonetic and spelling errors typical of ASR transcripts (especially proper names).
+
+@derive(std.Json)
+pub struct FuzzyHit {
+    pub id: str = ""
+    pub title: str = ""
+    pub created_at: str = ""
+    pub duration_sec: u32 = 0
+    pub language: str = ""
+    pub score: f64 = 0.0
+    pub source: str = ""
+    pub timestamp: str = ""
+    pub start_sec: f32 = 0.0f32
+    pub speaker: str = ""
+    pub snippet: str = ""
+}
+
+@derive(std.Json)
+pub struct FuzzySearchReply {
+    pub ok: bool = true
+    pub query: str = ""
+    pub fuzzy: bool = true
+    pub results: Vec<FuzzyHit> = []
+}
+
+/// True when `note.created_at` falls on the same local YYYY-MM-DD date as `today_iso`.
+pub fn note_is_on_date(note: MeetingNote, today_iso: str) -> bool {
+    if note.created_at.len() < 10 || today_iso.len() < 10 { return false }
+    note.created_at[0..10] == today_iso[0..10]
+}
+
+/// Folds ASCII uppercase and common Latin-1 diacritics (Dutch/European accents) into lowercase ASCII.
+pub fn fold_latin(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+            i += 1
+        } else if b < 128 {
+            out.push_byte(b)
+            i += 1
+        } else if b == 195 && i + 1 < s.len() {
+            // UTF-8 Latin-1 Supplement U+00C0..U+00FF
+            let c = s.byte(i + 1)
+            let folded: u8 = if (c >= 128 && c <= 133) || (c >= 160 && c <= 165) { 97 }       // a
+                else if c == 135 || c == 167 { 99 }                                           // c
+                else if (c >= 136 && c <= 139) || (c >= 168 && c <= 171) { 101 }              // e
+                else if (c >= 140 && c <= 143) || (c >= 172 && c <= 175) { 105 }              // i
+                else if c == 145 || c == 177 { 110 }                                          // n
+                else if (c >= 146 && c <= 150) || c == 152 || (c >= 178 && c <= 182) || c == 184 { 111 } // o
+                else if (c >= 153 && c <= 156) || (c >= 185 && c <= 188) { 117 }              // u
+                else if c == 157 || c == 189 || c == 191 { 121 }                              // y
+                else if c == 159 { 115 }                                                      // ß -> s
+                else { 0 }
+            if folded != 0 {
+                out.push_byte(folded)
+            } else {
+                out.push_byte(b)
+                out.push_byte(c)
+            }
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => std.text.lower(s) }
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b >= 128
+}
+
+pub struct WordSpan {
+    pub norm: str
+    pub start: u64
+    pub end: u64
+}
+
+/// Tokenizes `text` into folded alphanumeric words with byte offsets in the original text.
+pub fn tokenize_words(text: str) -> Vec<WordSpan> {
+    let out: Vec<WordSpan> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let is_alnum = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b >= 128
+        if !is_alnum {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < text.len() {
+            let c = text.byte(i)
+            if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c >= 128 {
+                i += 1
+            } else {
+                break
+            }
+        }
+        let norm = fold_latin(text[start..i].clone())
+        if !norm.is_empty() { out.push(WordSpan { norm, start, end: i }) }
+    }
+    out
+}
+
+/// Dutch & English ASR phonetic key: folds common consonant/vowel confusions and collapses doubles.
+pub fn phonetic_key(word: str) -> str {
+    let w = fold_latin(word)
+    let raw = std.bytes.Bytes.with_capacity(w.len())
+    let i: u64 = 0
+    while i < w.len() {
+        let b = w.byte(i)
+        if !is_word_byte(b) { i += 1; continue }
+        let n1 = if i + 1 < w.len() { w.byte(i + 1) } else { 0u8 }
+        let n2 = if i + 2 < w.len() { w.byte(i + 2) } else { 0u8 }
+        if b == 115 && n1 == 99 && n2 == 104 { // sch -> sg
+            raw.push_byte(115); raw.push_byte(103); i += 3
+        } else if b == 112 && n1 == 104 { // ph -> f
+            raw.push_byte(102); i += 2
+        } else if b == 113 && n1 == 117 { // qu -> kw
+            raw.push_byte(107); raw.push_byte(118); i += 2
+        } else if b == 99 && n1 == 107 { // ck -> k
+            raw.push_byte(107); i += 2
+        } else if b == 99 && n1 == 104 { // ch -> g
+            raw.push_byte(103); i += 2
+        } else if b == 103 && n1 == 104 { // gh -> g
+            raw.push_byte(103); i += 2
+        } else if (b == 105 && n1 == 106) || (b == 101 && n1 == 105) { // ij, ei -> y
+            raw.push_byte(121); i += 2
+        } else if (b == 111 && n1 == 117) || (b == 97 && n1 == 117) || (b == 111 && n1 == 101) { // ou, au, oe -> u
+            raw.push_byte(117); i += 2
+        } else if b == 105 && n1 == 101 { // ie -> i
+            raw.push_byte(105); i += 2
+        } else if b == 97 && n1 == 101 { // ae -> e
+            raw.push_byte(101); i += 2
+        } else if b == 117 && n1 == 101 { // ue -> u
+            raw.push_byte(117); i += 2
+        } else if (b == 100 && n1 == 116) || (b == 116 && n1 == 104) { // dt, th -> t
+            raw.push_byte(116); i += 2
+        } else if b == 99 || b == 113 { // c, q -> k
+            raw.push_byte(107); i += 1
+        } else if b == 118 { // v -> f
+            raw.push_byte(102); i += 1
+        } else if b == 122 { // z -> s
+            raw.push_byte(115); i += 1
+        } else if b == 119 { // w -> v
+            raw.push_byte(118); i += 1
+        } else if b == 120 { // x -> ks
+            raw.push_byte(107); raw.push_byte(115); i += 1
+        } else {
+            raw.push_byte(b); i += 1
+        }
+    }
+    let s = raw.to_str() catch { std.Malformed { .. } => w }
+    // Collapse doubled letters and fold final devoicing (Dutch d->t, b->p).
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev: u8 = 0
+    for j in 0u64..s.len() {
+        let c = s.byte(j)
+        let mapped = if j + 1 == s.len() && c == 100 { 116u8 } else if j + 1 == s.len() && c == 98 { 112u8 } else { c }
+        if mapped != prev {
+            out.push_byte(mapped)
+            prev = mapped
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s }
+}
+
+/// Optimal string alignment (Damerau-Levenshtein) edit distance on UTF-8/ASCII bytes.
+pub fn edit_distance(a: str, b: str) -> u64 {
+    let m = a.len()
+    let n = b.len()
+    if m == 0 { return n }
+    if n == 0 { return m }
+    let cols = n + 1
+    let dp = Vec.filled<u64>((m + 1) * cols, 0)
+    for i in 0u64..m + 1 { dp[i * cols] = i }
+    for j in 0u64..n + 1 { dp[j] = j }
+    for i in 1u64..m + 1 {
+        let ai = a.byte(i - 1)
+        for j in 1u64..n + 1 {
+            let bj = b.byte(j - 1)
+            let cost: u64 = if ai == bj { 0 } else { 1 }
+            let del = dp[(i - 1) * cols + j] + 1
+            let ins = dp[i * cols + j - 1] + 1
+            let sub = dp[(i - 1) * cols + j - 1] + cost
+            let best = std.num.min(del, std.num.min(ins, sub))
+            if i > 1 && j > 1 && ai == b.byte(j - 2) && a.byte(i - 2) == bj {
+                let tr = dp[(i - 2) * cols + j - 2] + 1
+                if tr < best { best = tr }
+            }
+            dp[i * cols + j] = best
+        }
+    }
+    dp[m * cols + n]
+}
+
+/// Similarity in [0.0, 1.0] between one query token and one candidate word (both folded).
+pub fn word_similarity(q: str, c: str) -> f64 {
+    if q.is_empty() || c.is_empty() { return 0.0 }
+    if q == c { return 1.0 }
+    let ql = q.len()
+    let cl = c.len()
+    if ql <= 2 { return 0.0 }
+    if ql == 3 {
+        if cl >= 3 && c.starts_with(q) { return 0.80 }
+        if phonetic_key(q) == phonetic_key(c) && cl <= 4 { return 0.72 }
+        return 0.0
+    }
+    if c.starts_with(q) || (cl >= 4 && q.starts_with(c) && ql <= cl + 3) {
+        return 0.92
+    }
+    if c.contains(q) { return 0.88 }
+
+    let max_l = std.num.max(ql, cl)
+    let diff = if ql > cl { ql - cl } else { cl - ql }
+    let max_e: u64 = if max_l <= 4 { 1 } else if max_l <= 7 { 2 } else { 3 }
+    let raw_sim: f64 = 0.0
+    if diff <= max_e {
+        let d = edit_distance(q, c)
+        let allowed = d <= max_e && (d == 1 || d * 3 <= max_l)
+        if allowed { raw_sim = 1.0 - d.to_f64() / max_l.to_f64() }
+    }
+
+    let pq = phonetic_key(q)
+    let pc = phonetic_key(c)
+    let p_max = std.num.max(pq.len(), pc.len())
+    let p_diff = if pq.len() > pc.len() { pq.len() - pc.len() } else { pc.len() - pq.len() }
+    let phon_sim: f64 = 0.0
+    if p_max >= 3 && p_diff <= 2 {
+        let pd = edit_distance(pq, pc)
+        if pd == 0 {
+            phon_sim = 0.90
+        } else if pd == 1 && p_max >= 4 {
+            phon_sim = 0.80 - 0.15 * (1.0 / p_max.to_f64())
+        } else if pd == 2 && p_max >= 7 {
+            phon_sim = 0.66
+        }
+    }
+    std.f64.max(raw_sim, phon_sim)
+}
+
+priv fn clamp_utf8_left(s: str, pos: u64) -> u64 {
+    let at = std.num.min(pos, s.len())
+    while at > 0 && (s.byte(at) & 192) == 128 { at -= 1 }
+    at
+}
+
+priv fn clamp_utf8_right(s: str, pos: u64) -> u64 {
+    let at = std.num.min(pos, s.len())
+    while at < s.len() && (s.byte(at) & 192) == 128 { at += 1 }
+    at
+}
+
+/// Extracts a readable snippet around byte offset `center` in `text`.
+priv fn make_snippet(text: str, center: u64, max_len: u64) -> str {
+    let clean = text.replace("\n", " ").replace("\r", " ").trim()
+    if clean.len() <= max_len { return clean }
+    let half = max_len / 2
+    let start = if center > half { center - half } else { 0u64 }
+    let end = std.num.min(clean.len(), start + max_len)
+    if end == clean.len() && clean.len() > max_len { start = clean.len() - max_len }
+    start = clamp_utf8_left(clean, start)
+    end = clamp_utf8_right(clean, end)
+    // Snap to word boundaries when possible.
+    if start > 0 {
+        let sp = start
+        while sp < end && clean.byte(sp) != 32 && sp < start + 18 { sp += 1 }
+        if sp < end && clean.byte(sp) == 32 { start = sp + 1 }
+    }
+    if end < clean.len() {
+        let sp = end
+        while sp > start && clean.byte(sp - 1) != 32 && end - sp < 18 { sp -= 1 }
+        if sp > start && clean.byte(sp - 1) == 32 { end = sp - 1 }
+    }
+    start = clamp_utf8_left(clean, start)
+    end = clamp_utf8_right(clean, end)
+    let body = clean[start..end].trim()
+    let out = ""
+    if start > 0 { out.push("… ") }
+    out.push(body)
+    if end < clean.len() { out.push(" …") }
+    out
+}
+
+@derive(Copy)
+priv struct BlockMatch {
+    pub score: f64
+    pub offset: u64
+}
+
+/// Scores a single text block (line, title or paragraph) against folded query tokens.
+priv fn score_block(text: str, q_fold: str, q_toks: [str]) -> BlockMatch {
+    if text.trim().is_empty() || q_toks.is_empty() { return BlockMatch { score: 0.0, offset: 0 } }
+    let words = tokenize_words(text)
+    if words.is_empty() { return BlockMatch { score: 0.0, offset: 0 } }
+
+    let sum = 0.0
+    let matched: u64 = 0
+    let best_off: u64 = words[0].start
+    let best_tok_sim = 0.0
+
+    for qt in q_toks {
+        let tok_best = 0.0
+        let tok_off: u64 = 0
+        for i in 0u64..words.len() {
+            let s = word_similarity(qt, words[i].norm)
+            if s > tok_best { tok_best = s; tok_off = words[i].start }
+            // Check joined adjacent words for split proper names (e.g. "veld hoven" -> "veldhoven").
+            if qt.len() >= 5 && i + 1 < words.len() && words[i].norm.len() + words[i + 1].norm.len() <= qt.len() + 3 {
+                let joined = "${words[i].norm}${words[i + 1].norm}"
+                let js = word_similarity(qt, joined) * 0.96
+                if js > tok_best { tok_best = js; tok_off = words[i].start }
+            }
+        }
+        if tok_best >= 0.62 {
+            sum += tok_best
+            matched += 1
+            if tok_best > best_tok_sim { best_tok_sim = tok_best; best_off = tok_off }
+        }
+    }
+
+    // Also try joining a 2-word query against single compound words (e.g. "open ai" -> "openai").
+    let joined_score = 0.0
+    if q_toks.len() == 2 {
+        let qj = "${q_toks[0]}${q_toks[1]}"
+        for w in words {
+            let s = word_similarity(qj, w.norm) * 0.95
+            if s > joined_score { joined_score = s; best_off = w.start }
+        }
+    }
+
+    let avg = sum / q_toks.len().to_f64()
+    // Require meaningful coverage for multi-word queries.
+    let min_needed = if q_toks.len() <= 2 { 1u64 } else { (q_toks.len() + 1) / 2 }
+    let base = if matched >= min_needed { avg } else { 0.0 }
+    let score = std.f64.max(base, joined_score)
+    if score < 0.62 { return BlockMatch { score: 0.0, offset: 0 } }
+
+    // Small bonus when the exact folded phrase appears verbatim.
+    let t_fold = fold_latin(text)
+    if t_fold.contains(q_fold) {
+        score = std.f64.min(1.0, score + 0.12)
+    }
+    BlockMatch { score, offset: best_off }
+}
+
+priv fn score_multiline(text: str, q_fold: str, q_toks: [str]) -> (f64, str) {
+    let best_sc = 0.0
+    let best_snip = ""
+    for line in text.lines() {
+        let m = score_block(line, q_fold, q_toks)
+        if m.score > best_sc {
+            best_sc = m.score
+            best_snip = make_snippet(line, m.offset, 140)
+        }
+    }
+    // Also score whole block if query tokens span adjacent lines.
+    if best_sc == 0.0 {
+        let m = score_block(text, q_fold, q_toks)
+        if m.score > 0.0 {
+            best_sc = m.score
+            best_snip = make_snippet(text, m.offset, 140)
+        }
+    }
+    (best_sc, best_snip)
+}
+
+/// Fuzzy-searches `notes` across title, own notes, enhanced notes and transcript, returning ranked hits.
+pub fn fuzzy_search_notes(notes: [MeetingNote], query: str) -> Vec<FuzzyHit> {
+    let q_fold = fold_latin(query.trim())
+    if q_fold.is_empty() { return [] }
+    let spans = tokenize_words(query)
+    let q_toks: Vec<str> = []
+    for sp in spans {
+        if !q_toks.contains(sp.norm) { q_toks.push(sp.norm.clone()) }
+    }
+    if q_toks.is_empty() { return [] }
+
+    let hits: Vec<FuzzyHit> = []
+    for note in notes {
+        let best_sc = 0.0
+        let best_src = ""
+        let best_ts = ""
+        let best_start = 0.0f32
+        let best_spk = ""
+        let best_snip = ""
+
+        let tm = score_block(note.title, q_fold, q_toks.view_of())
+        if tm.score > 0.0 {
+            let sc = std.f64.min(1.0, tm.score + 0.05)
+            if sc > best_sc {
+                best_sc = sc
+                best_src = "title"
+                best_snip = note.title.clone()
+            }
+        }
+
+        let (un_sc, un_snip) = score_multiline(note.user_notes, q_fold, q_toks.view_of())
+        if un_sc > best_sc {
+            best_sc = un_sc
+            best_src = "notes"
+            best_ts = ""
+            best_start = 0.0f32
+            best_spk = ""
+            best_snip = un_snip
+        }
+
+        let (en_sc, en_snip) = score_multiline(note.enhanced_notes, q_fold, q_toks.view_of())
+        if en_sc > best_sc {
+            best_sc = en_sc
+            best_src = "enhanced"
+            best_ts = ""
+            best_start = 0.0f32
+            best_spk = ""
+            best_snip = en_snip
+        }
+
+        for line in note.transcript {
+            let lm = score_block(line.text, q_fold, q_toks.view_of())
+            if lm.score > best_sc {
+                best_sc = lm.score
+                best_src = "transcript"
+                best_ts = format_timestamp_f32(line.start_sec)
+                best_start = line.start_sec
+                best_spk = line.speaker.clone()
+                best_snip = make_snippet(line.text, lm.offset, 140)
+            }
+        }
+
+        if best_sc > 0.0 {
+            let rounded = std.f64.round(best_sc * 1000.0) / 1000.0
+            hits.push(FuzzyHit {
+                id: note.id.clone(),
+                title: note.title.clone(),
+                created_at: note.created_at.clone(),
+                duration_sec: note.duration_sec,
+                language: note_languages(note),
+                score: rounded,
+                source: best_src,
+                timestamp: best_ts,
+                start_sec: best_start,
+                speaker: best_spk,
+                snippet: best_snip,
+            })
+        }
+    }
+
+    // Sort highest score first; tie-break by newest note first.
+    hits.sort_by { a, b =>
+        let sa = (a.score * 1000.0).to_i64()
+        let sb = (b.score * 1000.0).to_i64()
+        if sa != sb { std.Ord.cmp(sb, sa) } else { std.Ord.cmp("${b.created_at} ${b.id}", "${a.created_at} ${a.id}") }
+    }
+    hits
+}

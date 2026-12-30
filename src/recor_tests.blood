@@ -402,3 +402,86 @@ test "clip_note_audio extracts exact samples across multiple recordings and refu
         }
     }
 }
+
+test "fuzzy search tolerates misheard names and returns ranked snippets with timestamps" {
+    let n1 = MeetingNote {
+        id: "n1",
+        title: "Call in Google Chrome",
+        created_at: "2026-12-30T10:00:00+01:00",
+        transcript: [
+            TranscriptLine { speaker: "Other", text: "We gaan morgen naar het kantoor in Velthoven om het plan te bespreken.", start_sec: 425.0f32, end_sec: 431.0f32 },
+            TranscriptLine { speaker: "Me", text: "Goed idee, dan spreken we ook met Kranen burg over de levering.", start_sec: 435.0f32, end_sec: 440.0f32 },
+        ],
+    }
+    let n2 = MeetingNote {
+        id: "n2",
+        title: "Weekly Product Sync",
+        created_at: "2026-12-29T10:00:00+01:00",
+        user_notes: "Met with Filips team about Q2 schedule",
+        transcript: [
+            TranscriptLine { speaker: "Me", text: "Let's finalize the roadmap.", start_sec: 10.0f32, end_sec: 13.0f32 },
+        ],
+    }
+    let n3 = MeetingNote {
+        id: "n3",
+        title: "Unrelated Chat",
+        created_at: "2026-12-28T10:00:00+01:00",
+        transcript: [
+            TranscriptLine { speaker: "Me", text: "De koffie staat klaar in de keuken.", start_sec: 2.0f32, end_sec: 5.0f32 },
+        ],
+    }
+    let all: Vec<MeetingNote> = [n1, n2, n3]
+
+    // Misheard place name "Veldhoven" vs "Velthoven" in transcript -> timestamp 07:05.
+    let h1 = fuzzy_search_notes(all.view_of(), "Veldhoven")
+    assert(h1.len() == 1 && h1[0].id == "n1" && h1[0].source == "transcript" && h1[0].timestamp == "07:05")
+    assert(h1[0].snippet.contains("Velthoven"))
+
+    // Split proper name "Kranenburg" vs "Kranen burg" in transcript -> timestamp 07:15.
+    let h2 = fuzzy_search_notes(all.view_of(), "Kranenburg")
+    assert(h2.len() == 1 && h2[0].id == "n1" && h2[0].timestamp == "07:15")
+
+    // Phonetic mismatch "Philips" vs "Filips" in user_notes.
+    let h3 = fuzzy_search_notes(all.view_of(), "Philips")
+    assert(h3.len() == 1 && h3[0].id == "n2" && h3[0].source == "notes" && h3[0].timestamp.is_empty())
+
+    // Date filter matches local YYYY-MM-DD only.
+    assert(note_is_on_date(all[0], "2026-12-30T18:00:00+01:00"))
+    assert(!note_is_on_date(all[1], "2026-12-30T18:00:00+01:00"))
+}
+
+test "strict CLI parsing rejects unknown options and supports per-command help" {
+    assert((try parse_cli_args(["notes", "list", "--bogus"])).is_err())
+    assert((try parse_cli_args(["notes", "search"])).is_err())
+    assert((try parse_cli_args(["notes", "search", "   "])).is_err())
+    assert((try parse_cli_args(["notes", "list", "extra"])).is_err())
+    assert((try parse_cli_args(["notes", "clip", "n1", "--from", "0", "--to", "5", "--duration", "5", "--output", "a.wav"])).is_err())
+    assert((try parse_cli_args(["notes", "clip", "n1", "--from", "0", "--duration", "5"])).is_err())
+    assert((try parse_cli_args(["transcribe", "a.wav", "--beam", "9"])).is_err())
+
+    let h1 = parse_cli_args(["notes", "--help"])?
+    assert(h1.help && h1.cmd == "notes" && h1.sub.is_empty())
+    let h2 = parse_cli_args(["notes", "clip", "--help"])?
+    assert(h2.help && h2.cmd == "notes" && h2.sub == "clip")
+    assert(command_help("notes", "clip").contains("--duration"))
+    let h3 = parse_cli_args(["transcribe", "--help"])?
+    assert(h3.help && h3.cmd == "transcribe")
+    let lt = parse_cli_args(["notes", "list", "--today", "--json"])?
+    assert(lt.today && lt.json_out)
+    let fz = parse_cli_args(["notes", "search", "Veldhoven", "--fuzzy"])?
+    assert(fz.fuzzy && fz.arg1 == "Veldhoven")
+}
+
+test "call titles extract meeting names, strip browser noise and fall back safely" {
+    assert(best_call_title(["Meet - Weekly Product Sync - Google Chrome"], "Call in Google Chrome") == "Weekly Product Sync")
+    assert(best_call_title(["(2) Meet - abc-defg-hij - Google Chrome - Work"], "Call in Google Chrome") == "Google Meet")
+    assert(best_call_title(["Q2 Roadmap | Microsoft Teams - Google Chrome"], "Call in Google Chrome") == "Q2 Roadmap")
+    assert(best_call_title(["Sprint Review - Zoom Workplace"], "Zoom Meeting") == "Sprint Review")
+    assert(best_call_title(["Huddle - #engineering - Slack"], "Slack Huddle") == "Slack Huddle - #engineering")
+    // Unrelated browser tabs fall back rather than inventing a bogus title.
+    assert(best_call_title(["Inbox - Gmail - Google Chrome", "Meeting notes - Google Docs - Google Chrome"], "Call in Google Chrome") == "Call in Google Chrome")
+    // Updating title when browser finishes loading a meeting name while same app stays active.
+    let d = MeetingDetectState { active: true, app_name: "Google Chrome", meeting_title: "Call in Google Chrome" }
+    let _ = note_call(mut d, "Google Chrome", "Weekly Product Sync")
+    assert(d.meeting_title == "Weekly Product Sync")
+}
