@@ -1,0 +1,76 @@
+namespace recor
+
+// The user service owns the microphone between two separate SSH commands.
+// An unfinished recording stays on disk until its note has been saved.
+@derive(std.Json)
+priv struct Take { pub id: str, pub title: str, pub language: str }
+
+@derive(std.Json)
+priv struct CaptureStatus { pub recording: bool, pub pending: bool }
+
+priv fn invoke(tool: str, argv: Vec<str>) -> bool needs { std.sys.Process } {
+    let c = std.sys.command(tool)
+    c.args = argv.clone()
+    c.timeout_ns = 12000000000
+    let r: Option<std.sys.Output> = try std.sys.Process.run(c)
+    r is .Some(_)
+}
+priv fn running() -> bool needs { std.sys.Process } {
+    invoke("/usr/bin/systemctl",["--user","is-active","--quiet","recor-blood-capture.service"])
+}
+priv fn capture_status(home: str, json: bool) -> (u8,str) needs { std.sys.Process, std.sys.Fs } {
+    let active = running()
+    let pending = std.sys.Fs.exists("${config_dir(home)}/pending.json") catch { std.sys.IoError { .. } => false }
+    if json { return (0, pretty_json(CaptureStatus { recording:active, pending })) }
+    (0, if active { "Recording\n" } else if pending { "Stopped. Run recor record stop to finish the transcript.\n" } else { "Idle\n" })
+}
+
+pub fn capture_request(req: CliReq) -> (u8,str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, tinyasr.Blas } {
+    let home = recor_home()
+    let json = req.json_out
+    if req.cmd=="status" { return capture_status(home,json) }
+    if req.no_wait { return err_out("Linux recording stop is synchronous",json) }
+    let dir = config_dir(home)
+    let audio = audio_dir(home)
+    let pending = "$dir/pending.json"
+    if req.sub=="start" {
+        let source = std.sys.Env.var("RECOR_SOURCE") ?? ""
+        let args: Vec<str> = ["--user","--quiet","--collect","--unit=recor-blood-capture","--property=UMask=0077","--property=KillSignal=SIGINT","--property=Type=exec","--setenv=LD_LIBRARY_PATH","--",std.sys.Env.var("RECOR_FFMPEG") ?? "/usr/bin/ffmpeg","-nostdin","-loglevel","error","-n"]
+        if source.starts_with("pulse:") || source.starts_with("alsa:") {
+            let at: u64 = if source.starts_with("alsa:") { 4 } else { 5 }
+            args.append_cloned(["-f", source[0..at].clone(), "-i",source[at+1..source.len()].clone()])
+        } else if source.starts_with("file:/") {
+            args.append_cloned(["-re","-protocol_whitelist","file","-i",source[5..source.len()].clone()])
+        } else { return err_out("set RECOR_SOURCE to pulse:SOURCE or alsa:DEVICE on Lenovo",json) }
+        let take = Take { id:new_id("take",now_iso(),std.perf.now_ns()), title:if req.arg1.is_empty() { "Recording" } else {req.arg1.clone()}, language:req.lang.clone() }
+        let _ = std.sys.Fs.make_dir_all(audio) catch { std.sys.IoError { .. } => return err_out("cannot create audio directory",json) }
+        let claimed = with_notes_lock(home) {
+            let exists = std.sys.Fs.exists(pending) catch { std.sys.IoError { .. } => true }
+            !exists && write_text_atomic(pending,std.json.encode(take))
+        }
+        if !claimed { return err_out("a recording is pending, check recor status",json) }
+        let path = "$audio/${take.id}.wav"
+        args.append_cloned(["-vn","-ac","1","-ar","16000","-c:a","pcm_s16le",path.clone()])
+        let launched = invoke("/usr/bin/systemd-run",args)
+        std.sys.Clock.sleep(std.time.millis(450))
+        if !launched || !running() {
+            if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true }) {
+                std.sys.Fs.remove(pending) catch { std.sys.IoError { .. } => {} }
+            }
+            return err_out("capture did not start; check your audio source and user service",json)
+        }
+        return capture_status(home,json)
+    }
+    if req.sub!="stop" { return err_out("use record start or record stop",json) }
+    let raw: Option<str> = try std.sys.Fs.read_text(pending)
+    let .Some(s) = raw else { return err_out("no pending recording",json) }
+    let take = std.json.decode<Take>(s) catch { std.json.Bad { .. } => return err_out("invalid pending recording",json) }
+    if !is_note_id(take.id) { return err_out("invalid recording ID",json) }
+    if running() && !invoke("/usr/bin/systemctl",["--user","stop","recor-blood-capture.service"]) {
+        return err_out("cannot stop capture",json)
+    }
+    let file = "$audio/${take.id}.wav"
+    let result = transcribe_file(CliReq { cmd:"import",sub:"recorded",arg1:file.clone(),arg2:take.id,title:take.title,lang:take.language,json_out:json },file,load_settings())
+    if result.0==0 { std.sys.Fs.remove(pending) catch { std.sys.IoError { .. } => return err_out("saved, but could not clear pending.json",json) } }
+    result
+}
