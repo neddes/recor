@@ -96,37 +96,57 @@ priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
     0
 }
 
-priv fn parse_cli(args: [str]) -> CliReq {
-    let req = CliReq { cmd: args[0].clone() }
+priv struct Invalid { why: str }
+
+priv fn parse_cli(args: [str]) -> CliReq fails { Invalid } {
+    let cmd = args[0]
+    let req = CliReq { cmd: cmd.clone() }
     let pos: Vec<str> = []
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
-        if a == "--json" { req.json_out = true }
-        else if a == "--no-wait" { req.no_wait = true }
-        else if a == "--lang" && i + 1 < args.len() { i += 1; req.lang = args[i].clone() }
-        else if a == "--title" && i + 1 < args.len() { i += 1; req.title = args[i].clone() }
-        else if a == "--template" && i + 1 < args.len() { i += 1; req.template = args[i].clone() }
-        else if a == "--note" && i + 1 < args.len() { i += 1; req.arg2 = args[i].clone() }
-        else if a == "--beam" && i + 1 < args.len() {
-            i += 1
-            let b = std.num.parse_u64(args[i]) catch {
-                std.Malformed { .. } => 4u64
-                std.Overflow { .. } => 4u64
-            }
-            req.beam = std.num.clamp(b, 1u64, 8u64).to_u32()
-        } else {
-            pos.push(a.clone())
-        }
         i += 1
+        if a == "--json" { req.json_out = true
+            continue
+        }
+        if !a.starts_with("-") { pos.push(a.clone())
+            continue
+        }
+        let audio = cmd=="import" || cmd=="transcribe"
+        let allowed = (a=="--lang" && (audio || cmd=="record")) ||
+            (a=="--beam" && audio) || (a=="--title" && cmd=="import") ||
+            (a=="--note" && cmd=="ask") || (a=="--template" && cmd=="enhance")
+        if !allowed { fail Invalid { why:"unsupported option $a for $cmd" } }
+        if i>=args.len() || args[i].starts_with("--") || args[i].trim().is_empty() {
+            fail Invalid { why:"missing value for $a" }
+        }
+        let v = args[i]
+        i += 1
+        if a=="--lang" { req.lang = v.clone() }
+        else if a=="--title" { req.title = v.clone() }
+        else if a=="--template" { req.template = v.clone() }
+        else if a=="--note" { req.arg2 = v.clone() }
+        else {
+            let beam: Option<u64> = try std.num.parse_u64(v)
+            let n = beam ?? 0u64
+            if n<1 || n>8 { fail Invalid { why:"--beam must be an integer from 1 to 8" } }
+            req.beam = n.to_u32()
+        }
     }
-    if req.cmd == "notes" || req.cmd == "models" || req.cmd == "record" || req.cmd == "prompt" {
-        if pos.len() >= 1 { req.sub = pos[0].clone() }
-        if pos.len() >= 2 { req.arg1 = pos[1].clone() }
-        if pos.len() >= 3 { req.arg2 = pos[2].clone() }
-    } else {
-        if pos.len() >= 1 { req.arg1 = pos[0].clone() }
-        if pos.len() >= 2 && req.arg2.is_empty() { req.arg2 = pos[1].clone() }
+    let grouped = cmd=="notes" || cmd=="models" || cmd=="record"
+    if grouped && !pos.is_empty() { req.sub = pos[0].clone() }
+    let index: u64 = if grouped { 1 } else { 0 }
+    let takes_arg = if cmd=="notes" { req.sub!="list" } else if cmd=="models" { req.sub=="download" }
+        else if cmd=="record" { req.sub=="start" } else { cmd!="status" }
+    if pos.len()>index {
+        if pos.len()>index+1 || !takes_arg { fail Invalid { why:"unexpected argument for $cmd" } }
+        req.arg1 = pos[index].clone()
+    }
+    if cmd=="notes" && req.sub=="search" && req.arg1.trim().is_empty() {
+        fail Invalid { why:"provide text to search for" }
+    }
+    if cmd=="record" && req.sub!="start" && !req.lang.is_empty() {
+        fail Invalid { why:"--lang applies to record start" }
     }
     req
 }
@@ -436,14 +456,19 @@ pub fn main() -> u8 {
         if args.is_empty() || args.contains("--help") {
             return write_stdout("recor status | record start [TITLE] [--lang LANG] | record stop (set RECOR_SOURCE for start)\nrecor transcribe|import FILE [--lang auto|en|nl] [--beam 1-8] [--title TITLE]\nrecor notes list|new|show|export|search|audio [ARG]\nrecor models list|download [PACK] | ask QUESTION [--note ID] | enhance [ID] [--template NAME] | config get [--json]\n")
         }
-        if args[0] == "config" && (args.len() == 1 || args[1] == "get") {
+        let req = parse_cli(args.view_of()) catch { Invalid { why } => {
+            let (_, error) = err_out(why,args.contains("--json"))
+            let _ = write_stdout(error)
+            return 1
+        }}
+        if req.cmd=="config" && (req.arg1.is_empty() || req.arg1=="get") {
             let s = load_settings()
             s.ai_api_key = ""
             s.custom_api_key = ""
             return write_stdout(pretty_json(s))
         }
-        let (code, body) = execute_cli_req(parse_cli(args.view_of()))
-        let _ = write_stdout(body)
+        let (code, body) = execute_cli_req(req)
+        if write_stdout(body)!=0 { return 1 }
         code
     }
 }

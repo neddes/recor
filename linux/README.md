@@ -34,3 +34,5 @@ recor notes audio NOTE_ID
 The status must show an active recording. Stop must return a note with transcript segments. The audio path should refer to a retained WAV. For a real Linux source set RECOR_SOURCE to pulse:SOURCE or alsa:DEVICE. Capture uses one mono stream. Stop waits for transcription. If transcription fails, the WAV and pending record remain for another stop attempt.
 
 No Mac audio, Mac archive sync, live captions, automatic meeting detection, GUI, speaker split or asynchronous import. Choose the machine that owns the input. Avoid simultaneous recording commands across alternate homes because the service is per user.
+
+Run `./linux/test.sh` after building for isolated note and argument checks. Supply an English audio file and an expected phrase to also test transcription and import, for example `./linux/test.sh example.m4a "hello world"`. This copies installed speech models into a temporary archive and uses no microphone.
