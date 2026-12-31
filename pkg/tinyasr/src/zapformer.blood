@@ -98,6 +98,7 @@ priv fn zap_conv3_swash(
 }
 
 priv struct ZapEmbed {
+    pub accelerated: bool
     pub c0: Linear
     pub c1: Linear
     pub c2: Linear
@@ -108,7 +109,7 @@ priv struct ZapEmbed {
     pub out: Linear
 }
 
-priv fn ZapEmbed.load(w: Tensors, d0: u64) -> ZapEmbed fails { ModelError } {
+priv fn ZapEmbed.load(w: Tensors, d0: u64, gpu: bool) -> ZapEmbed fails { ModelError } {
     let ok = ZAP_FW * ZAP_C3
     let ow = w.mat_f32("encoder_embed.out.weight", d0, ok)?
     let ow_perm = Vec.with_capacity<f32>(d0 * ok)
@@ -118,20 +119,45 @@ priv fn ZapEmbed.load(w: Tensors, d0: u64) -> ZapEmbed fails { ModelError } {
             ow_perm.push(ow[j * ok + src_p])
         }
     }
-    let pw1 = w.linear("encoder_embed.convnext.pointwise_conv1", true, 0, ZAP_C3)?
+    let pw1 = backend_linear(w.linear("encoder_embed.convnext.pointwise_conv1", true, 0, ZAP_C3)?, gpu)
     ZapEmbed {
+        accelerated: gpu,
         c0: w.conv_linear("encoder_embed.conv.0", 16, 1)?
         c1: w.conv_linear("encoder_embed.conv.3", 64, 16)?
         c2: w.conv_linear("encoder_embed.conv.5", ZAP_C3, 64)?
         dw_w: transpose_2d(w.vec_f32("encoder_embed.convnext.depthwise_conv.weight", ZAP_C3 * 49)?.view_of(), ZAP_C3, 49)
         dw_b: w.vec_f32("encoder_embed.convnext.depthwise_conv.bias", ZAP_C3)?
-        pw2: w.linear("encoder_embed.convnext.pointwise_conv2", true, ZAP_C3, pw1.out_dim())?
+        pw2: backend_linear(w.linear("encoder_embed.convnext.pointwise_conv2", true, ZAP_C3, pw1.out_dim())?, gpu)
         pw1,
         out: Linear { w: Weight.F32 { data: ow_perm, n: d0, k: ok }, bias: w.vec_f32("encoder_embed.out.bias", d0)? }
     }
 }
 
+priv fn ZapEmbed.gpu(emb: ZapEmbed, feats: [f32], t: u64) -> Option<Vec<f32>> needs { Blas } {
+    if !emb.accelerated || t < 32 || t > 4096 || feats.len() != t * 80 { return .None }
+    let .F32 { data: a, .. } = emb.c0.w else { return .None }
+    let .F32 { data: b, .. } = emb.c1.w else { return .None }
+    let .F32 { data: c, .. } = emb.c2.w else { return .None }
+    let .F32 { data: d, .. } = emb.pw1.w else { return .None }
+    let .F32 { data: e, .. } = emb.pw2.w else { return .None }
+    let tc = (t - 5) / 2 - 1
+    let y = Vec.filled<f32>(tc * ZAP_FW * ZAP_C3, 0.0f32)
+    let ok = Blas.embed(1, t, emb.pw1.out_dim(), feats,
+        a.view_of(), emb.c0.bias.view_of(), b.view_of(), emb.c1.bias.view_of(),
+        c.view_of(), emb.c2.bias.view_of(), emb.dw_w.view_of(), emb.dw_b.view_of(),
+        d.view_of(), emb.pw1.bias.view_of(), e.view_of(), emb.pw2.bias.view_of(),
+        mut y.items.slice_mut(0, y.len()))
+    if ok == 0 { return .None }
+    .Some(y)
+}
+
 priv fn ZapEmbed.forward(emb: ZapEmbed, feats: [f32], t: u64) -> (Vec<f32>, u64) needs { Blas } {
+    if emb.gpu(feats, t) is .Some(zb) {
+        let frames = (t - 5) / 2 - 1
+        let result = emb.out.apply(zb.view_of(), frames)
+        for i in 0u64..result.len() { result[i] *= 0.15f32 }
+        return (result, frames)
+    }
     let (x0, t0, f0) = zap_conv3_swash(feats, t, 80, 1, emb.c0, 1, 1, 1, 0)
     let (x1, t1, f1) = zap_conv3_swash(x0.view_of(), t0, f0, 16, emb.c1, 2, 2, 0, 0)
     let (rows, tc, _) = zap_conv3_swash(x1.view_of(), t1, f1, 64, emb.c2, 1, 2, 0, 3)
@@ -448,6 +474,7 @@ priv fn ZapLayer.forward(
 }
 
 priv struct ZapStack {
+    pub packed: Vec<f32>
     pub ds: u64
     pub dim: u64
     pub proj: Linear
@@ -472,7 +499,10 @@ priv fn ZapStack.forward(
         src[i] *= isc
     }
     let basis = angular_freq_basis(t)
-    for l in 0u64..zs.layers.len() {
+    let done = chunk_size == 0 && t <= 1200 && !zs.packed.is_empty() &&
+        Blas.zap(zs.packed.view_of(), zs.packed.len(), basis.view_of(), t, dim, src.view_of(), mut bypass.items.slice_mut(0, bypass.len())) == 1
+    let start = if done { zs.layers.len() } else { 0u64 }
+    for l in start..zs.layers.len() {
         zs.layers[l].forward(mut src.items.slice_mut(0, src.len()), t, dim, basis.view_of(), chunk_s, left_chunks)
         let rl = zs.residual_scales[l + 1]
         for i in 0u64..(t * dim) { bypass[i] += rl * src[i] }
@@ -491,7 +521,7 @@ pub struct ZapEncoder {
     out_ds: u64
 }
 
-pub fn ZapEncoder.load(w: Tensors) -> ZapEncoder fails { ModelError } {
+pub fn ZapEncoder.load(w: Tensors, gpu: bool) -> ZapEncoder fails { ModelError } {
     let ns = w.cfg_u64("n_stacks", 1, 16)?
     let d0 = w.cfg_u64("encoder_dim.0", 4, 4096)?
     let out_ds = if w.cfg_opt("output_downsampling_factor").is_some() {
@@ -532,11 +562,12 @@ pub fn ZapEncoder.load(w: Tensors) -> ZapEncoder fails { ModelError } {
             let norm = CausalSeqNorm.load(w, "$p.norm")?
             layers.push(ZapLayer { ff1, attn, has_conv: kernel > 0, conv, ff2, norm })
         }
-        stacks.push(ZapStack { ds, dim, proj, proj_t, input_scale, residual_scales, layers })
+        let packed: Vec<f32> = if gpu { pack_zap(layers.view_of(), residual_scales.view_of()) } else { [] }
+        stacks.push(ZapStack { packed, ds, dim, proj, proj_t, input_scale, residual_scales, layers })
     }
     if ds_max % out_ds != 0 { fail ModelError { msg: "the model's downsampling factors don't fit together" } }
     let out_norm = RmsNorm.load(w, "encoder.out_norm")?
-    let embed = ZapEmbed.load(w, d0)?
+    let embed = ZapEmbed.load(w, d0, gpu)?
     ZapEncoder { embed, stacks, out_norm, d0, enc_dim, ds_max, out_ds }
 }
 

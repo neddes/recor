@@ -459,6 +459,10 @@ test "strict CLI parsing rejects unknown options and supports per-command help" 
     assert((try parse_cli_args(["notes", "clip", "n1", "--from", "0", "--duration", "5"])).is_err())
     assert((try parse_cli_args(["transcribe", "a.wav", "--beam", "9"])).is_err())
 
+    let fast = parse_cli_args(["transcribe", "a.wav", "--lang", "en", "--fast"])?
+    assert(fast.fast && fast.beam == 4 && fast.lang == "en")
+    assert(!(parse_cli_args(["transcribe", "a.wav"])?).fast)
+    assert((try parse_cli_args(["import", "a.wav", "--fast"])).is_err())
     let h1 = parse_cli_args(["notes", "--help"])?
     assert(h1.help && h1.cmd == "notes" && h1.sub.is_empty())
     let h2 = parse_cli_args(["notes", "clip", "--help"])?
@@ -589,6 +593,10 @@ test "config set validates language, booleans, beam width and template" {
             assert(apply_config_set("/h", mut s, "language", "auto").is_empty())
             assert(apply_config_set("/h", mut s, "mixed_languages", "false").is_empty() && !s.mixed_languages)
             assert(!apply_config_set("/h", mut s, "mixed_languages", "maybe").is_empty())
+            assert(!s.gpu_acceleration)
+            assert(apply_config_set("/h", mut s, "gpu_acceleration", "true").is_empty() && s.gpu_acceleration)
+            assert(!apply_config_set("/h", mut s, "gpu_acceleration", "maybe").is_empty())
+            assert(apply_config_set("/h", mut s, "gpu_acceleration", "false").is_empty() && !s.gpu_acceleration)
             assert(apply_config_set("/h", mut s, "beam_width", "2").is_empty() && s.beam_width == 2)
             assert(!apply_config_set("/h", mut s, "beam_width", "9").is_empty())
             assert(apply_config_set("/h", mut s, "default_template", "customer").is_empty() && s.default_template == "customer")

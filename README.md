@@ -71,6 +71,7 @@ recor import memo.opus --title "Memo" --lang nl
 
 recor transcribe call.mp3 --json        # only the text, no note; detects the language
 recor transcribe call.wav --lang en --beam 1
+recor transcribe call.wav --lang en --fast  # parallel transcription for a completed file
 
 recor notes list [--today]              # list notes, or only today's (local date)
 recor notes latest [--deduplicate]      # show the most recent note
@@ -86,11 +87,18 @@ recor ask "What is the margin floor?"
 
 recor models list
 recor models download fr-de             # brings voice and language detection along
+recor config set gpu_acceleration true  # macOS Metal, off by default
 recor config set language nl            # lock default language (or auto)
 recor vocab add "Nordveld Systems"      # local names/terms for beam biasing & safe correction
 recor vocab list | remove "<term>" | clear
 recor notes clip --help                 # --help works on any command or subcommand
 ```
+
+In macOS Settings → TinyASR → Advanced, **GPU acceleration** enables Metal for supported Zipformer and Zapformer models, including English and Dutch. It applies when a recording, import or file transcription starts. The model weights use extra memory during transcription. Recor clears its Metal weight cache after the job. Linux uses CPU decoding.
+
+For completed files, `--fast` processes up to eight pieces in parallel. It cuts near pauses and skips live turn detection. This uses more memory and can change words, punctuation and timestamps near cuts. Select one language with `--lang en` or `--lang nl`. If Auto loads multiple languages, Recor keeps the sequential decoder to track language changes. Live calls and imports are unchanged.
+
+Run `python3 scripts/bench-transcribe.py call.wav --binary build/Recor.app/Contents/MacOS/recor` to compare both modes in English with beam width 4. The script times the full command, checks word times and checks that repeated runs produce the same segments.
 
 Notes are JSON files in `~/.config/recor/notes`, their audio M4A files in `~/.config/recor/audio`, and unfinished recordings WAV files in `~/.config/recor/recordings`. `RECOR_HOME` moves all of it, which is how the tests and screenshots avoid your notes: `RECOR_HOME=$(mktemp -d) recor self-shot docs/screenshots`.
 

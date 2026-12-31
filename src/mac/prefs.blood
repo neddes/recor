@@ -114,6 +114,7 @@ priv fn apply_setting_change(p: u64, tag: u64, val: u64) needs { std.sys.Env, st
     }
     else if tag == 9 { s.detect_meetings = val != 0 }
     else if tag == 10 { s.mixed_languages = on }
+    else if tag == 11 { s.gpu_acceleration = on }
     keep_settings(s)
     if tag == 7 { open_prefs_tab(p, 2) }
     refresh_workspace()
@@ -243,7 +244,9 @@ priv fn tab_models(p: u64, host: u64) needs { std.sys.Env, std.sys.Fs, macui.App
     }
 
     let top = P_TALL - 190.0 - card_h
-    let _ = macui.heading_label(host, c"Advanced", P_PAD, top - 28.0, w)
+    let _ = macui.heading_label(host, c"Advanced", P_PAD, top - 28.0, 130.0)
+    let _ = macui.row_label(host, c"GPU acceleration", P_PAD + w - 188.0, top - 28.0, 142.0, 18.0)
+    let _ = ctrl(p, host, macui.rect(P_PAD + w - 40.0, top - 31.0, 36.0, 24.0), K_SWITCH, 11, 0, 0, bit(s.gpu_acceleration))
     let adv = macui.panel_card(host, macui.rect(P_PAD, top - 196.0, w, 160.0))
     let _ = macui.row_label(adv, c"Mixed languages", 16.0, 128.0, 300.0, 18.0)
     let _ = macui.note_label(adv, c"With Auto, picks the language per sentence. Off: one per recording, less CPU.", macui.rect(16.0, 110.0, w - 90.0, 16.0), 11.0)

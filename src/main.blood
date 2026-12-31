@@ -104,7 +104,7 @@ pub fn main() -> u8 {
             req.output = abs_path(cwd, req.output)
         }
 
-        provide { macui.AppKit, RecorSys, tinyasr.Blas } {
+        provide { macui.AppKit, RecorSys, std.tasks.PoolTasks, tinyasr.Blas } {
             let (code, body) = run_cli(req)
             if !body.is_empty() { let _ = write_stdout(body) }
             code

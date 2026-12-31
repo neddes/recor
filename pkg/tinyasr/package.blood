@@ -2,9 +2,11 @@ Package {
     name: "tinyasr"
     version: "0.1.0"
     ffi: Ffi {
-        symbols: ["cblas_sgemm"]
+        symbols: ["cblas_sgemm", "rc_embed", "rc_stack", "rc_zap", "rc_release_cache"]
         macos: Link {
-            frameworks: ["Accelerate"]
+            c_sources: ["embed.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["Accelerate", "Metal", "MetalPerformanceShaders", "Foundation"]
         }
     }
 }

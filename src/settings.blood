@@ -20,6 +20,7 @@ pub struct Settings {
     pub auto_languages: Vec<str> = []
     // With Auto: decide the language of every sentence, for calls in more than one. Off: one per recording.
     pub mixed_languages: bool = true
+    pub gpu_acceleration: bool = false
     pub beam_width: u32 = 4
     pub capture_system_audio: bool = true
     pub capture_microphone: bool = true
@@ -164,6 +165,11 @@ pub fn apply_config_set(home: str, mut s: Settings, key: str, value: str) -> str
         s.model_pack = pack_for_language(v)
         return ""
     }
+    if key == "gpu_acceleration" {
+        let .Some(b) = parse_bool_setting(v) else { return "gpu_acceleration must be true or false" }
+        s.gpu_acceleration = b
+        return ""
+    }
     if key == "mixed_languages" {
         let .Some(b) = parse_bool_setting(v) else { return "mixed_languages must be true or false" }
         s.mixed_languages = b
@@ -191,7 +197,7 @@ pub fn apply_config_set(home: str, mut s: Settings, key: str, value: str) -> str
         s.default_template = v.clone()
         return ""
     }
-    "unknown config key '$key' (use language, mixed_languages, beam_width, default_template, detect_meetings, auto_enhance_on_stop)"
+    "unknown config key '$key' (use language, mixed_languages, gpu_acceleration, beam_width, default_template, detect_meetings, auto_enhance_on_stop)"
 }
 
 /// Lists languages supported by currently installed TinyASR model packs.

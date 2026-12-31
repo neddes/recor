@@ -862,10 +862,10 @@ priv fn load_lid(home: str) -> tinyasr.LidModel needs { std.sys.Fs } fails { tin
     }
 }
 
-priv fn load_pack(home: str, pack: str) -> tinyasr.Model needs { std.sys.Fs } fails { tinyasr.ModelError } {
+priv fn load_pack(home: str, pack: str, gpu: bool) -> tinyasr.Model needs { std.sys.Fs } fails { tinyasr.ModelError } {
     let path = model_file_path(home, pack)
     let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail tinyasr.ModelError { msg: no_model("The speech model $pack") } }
-    tinyasr.Model.from_bytes(move raw) catch {
+    tinyasr.Model.with_gpu(move raw, gpu) catch {
         tinyasr.ModelError { .. } => {
             set_aside(path)
             fail tinyasr.ModelError { msg: no_model("The speech model $pack") }
@@ -935,7 +935,7 @@ pub fn languages_for(home: str, first: str, auto: bool, s: Settings) -> Vec<str>
 }
 
 /// Loads what is needed to transcribe `langs`, in that order.
-pub fn load_recognizer(home: str, langs: [str]) -> tinyasr.Recognizer needs { std.sys.Fs } fails { tinyasr.ModelError } {
+pub fn load_recognizer(home: str, langs: [str], gpu: bool) -> tinyasr.Recognizer needs { std.sys.Fs } fails { tinyasr.ModelError } {
     let lid: Option<tinyasr.LidModel> = Option.None
     if langs.len() > 1 {
         lid = .Some(load_lid(home)?)
@@ -944,7 +944,7 @@ pub fn load_recognizer(home: str, langs: [str]) -> tinyasr.Recognizer needs { st
     for l in langs {
         let pack = installed_pack(home, l)
         if !r.has_pack(pack) {
-            let m = load_pack(home, pack)?
+            let m = load_pack(home, pack, gpu)?
             r.add_pack(pack, move m)
         }
         r.add_language(l, pack)?
@@ -972,6 +972,7 @@ priv fn transcribe_recording(home: str, rec: Recording) -> Outcome needs { std.s
 priv fn follow_recording(home: str, rec: Recording) -> Outcome needs { std.sys.Env, std.sys.Fs, macui.AppKit, RecorSys, tinyasr.Blas } fails { tinyasr.ModelError, CannotRead } {
     let id = rec.id
     let s = load_settings()
+    defer { if s.gpu_acceleration { tinyasr.Blas.release_cache() } }
     let vad = load_vad(home)?
     let fixed = rec.language != "auto"
     let lang = if fixed { rec.language.clone() } else { "" }
@@ -1037,7 +1038,7 @@ priv fn follow_recording(home: str, rec: Recording) -> Outcome needs { std.sys.E
 
         if rec_model.is_none() {
             let langs = languages_for(home, lang, !fixed, s)
-            let loaded = load_recognizer(home, langs.view_of())?
+            let loaded = load_recognizer(home, langs.view_of(), s.gpu_acceleration)?
             if !s.vocabulary.is_empty() { loaded.set_vocabulary(s.vocabulary.view_of()) }
             rec_model = .Some(move loaded)
             ts = [tinyasr.Transcriber.new(0, s.beam_width.to_u64()), tinyasr.Transcriber.new(0, s.beam_width.to_u64())]
@@ -1109,6 +1110,8 @@ pub fn finish_recording(id: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys
         if has_recording(n, id) { let _ = put_away(home, id); return "" }
     }
     let out = transcribe_recording(home, rec)
+    // The model and decoder have gone out of scope. Return unused pages even on failure.
+    let _ = std.mem.trim_heap()
     // deleted meanwhile, together with its note
     if load_recording(home, id) is .None { return "" }
     if !out.error.is_empty() {

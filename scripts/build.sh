@@ -93,6 +93,11 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
+  <!-- Let the menu bar app return large transcription buffers to macOS between jobs. -->
+  <key>LSEnvironment</key>
+  <dict>
+    <key>MallocLargeCache</key><string>0</string>
+  </dict>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>Recor records your microphone locally to transcribe meetings on-device with TinyASR.</string>
   <key>NSScreenCaptureUsageDescription</key><string>Recor captures system audio locally during meetings so no bot joins your call.</string>

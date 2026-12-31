@@ -165,8 +165,26 @@ priv struct DecLstm {
 }
 
 priv struct LangJoinerOut {
-    pub lin: Linear
+    pub weights: Vec<f32>
+    pub bias: Vec<f32>
     pub ids: Vec<u32>
+    pub input_dim: u64
+    pub transposed: bool
+}
+
+// TDT evaluates many small batches. Store its matrix in multiplication order
+// once so workers can share it without repacking it for each search step.
+priv fn LangJoinerOut.project(jo: LangJoinerOut, x: [f32], rows: u64) -> Vec<f32> needs { Blas } {
+    let n = jo.ids.len()
+    let out = if jo.transposed {
+        gemm_nn(x, jo.weights.view_of(), rows, n, jo.input_dim)
+    } else {
+        gemm_nt(x, jo.weights.view_of(), rows, n, jo.input_dim)
+    }
+    for r in 0u64..rows {
+        for col in 0u64..n { out[r * n + col] += jo.bias[col] }
+    }
+    out
 }
 
 priv struct Joiner {
@@ -270,6 +288,10 @@ priv fn load_eou_head(w: Tensors, enc_dim: u64, dec_dim: u64) -> Option<EouHead>
 }
 
 pub fn Model.from_bytes(move bytes: Vec<u8>) -> Model fails { ModelError } {
+    Model.with_gpu(move bytes, false)?
+}
+
+pub fn Model.with_gpu(move bytes: Vec<u8>, gpu: bool) -> Model fails { ModelError } {
     let w = Tensors.parse(move bytes)?
     let left_context = w.cfg_u64("left_context", 0, 1024)?
     let chunk = w.cfg_u64("chunk", 1, 512)?
@@ -282,12 +304,12 @@ pub fn Model.from_bytes(move bytes: Vec<u8>) -> Model fails { ModelError } {
     let d0: u64 = 0
     let enc_dim: u64 = 0
     if is_zap {
-        let z = ZapEncoder.load(w)?
+        let z = ZapEncoder.load(w, gpu)?
         d0 = z.d0
         enc_dim = z.enc_dim
         zap = .Some(z)
     } else {
-        let z = ZipEncoder.load(w)?
+        let z = ZipEncoder.load(w, gpu)?
         d0 = z.d0
         enc_dim = z.enc_dim
         zip = .Some(z)
@@ -366,6 +388,7 @@ pub fn Model.from_bytes(move bytes: Vec<u8>) -> Model fails { ModelError } {
 
     // used for every frame of every hypothesis: unpacked once here instead of each time
     let jfull = jdata.to_f32(jd.view_of())
+    let transposed = w.has("joiner.duration_linear.weight")
     let j_out: Vec<LangJoinerOut> = []
     for k in 0u64..n_langs {
         let first_end = if first_all || k == 0 { shared + lang_size } else { shared }
@@ -391,8 +414,8 @@ pub fn Model.from_bytes(move bytes: Vec<u8>) -> Model fails { ModelError } {
             let base = id.to_u64() * jdim
             for c in 0u64..jdim { sub.push(jfull[base + c]) }
         }
-        let lw = Weight.F32 { data: sub, n: n_ids, k: jdim }
-        j_out.push(LangJoinerOut { lin: Linear { w: lw, bias }, ids })
+        let weights = if transposed { transpose_2d(sub.view_of(), n_ids, jdim) } else { move sub }
+        j_out.push(LangJoinerOut { weights, bias, ids, input_dim: jdim, transposed })
     }
 
     let dur: Option<Linear> = if w.has("joiner.duration_linear.weight") {
@@ -605,7 +628,7 @@ pub fn Model.greedy(m: Model, enc: [f32], t: u64, lang: u64, mut dec: Decoding, 
         let eoff = i * jd
         for _ in 0u64..MAX_SYMBOLS {
             for c in 0u64..jd { h[c] = std.f32.tanh(ep[eoff + c] + dec.out[c]) }
-            let logit = jo.lin.apply(h.view_of(), 1)
+            let logit = jo.project(h.view_of(), 1)
             let best = argmax_from(logit.view_of(), 0)
             let id = jo.ids[best]
             if id == 0 { break }
@@ -628,7 +651,7 @@ priv fn Model.greedy_tdt(m: Model, dur: Linear, enc: [f32], t: u64, lang: u64, m
     while i < t {
         let eoff = i * jd
         for c in 0u64..jd { h[c] = std.f32.tanh(ep[eoff + c] + dec.out[c]) }
-        let logit = jo.lin.apply(h.view_of(), 1)
+        let logit = jo.project(h.view_of(), 1)
         let dl = dur.apply(h.view_of(), 1)
         let best = argmax_from(logit.view_of(), 0)
         let id = jo.ids[best]
@@ -698,7 +721,7 @@ priv fn Model.beam_rnnt(m: Model, enc: [f32], t: u64, lang: u64, beam: u64, bias
             let hoff = hi * jd
             for c in 0u64..jd { hrows[hoff + c] = std.f32.tanh(ep[eoff + c] + hyps[hi].dec.out[c]) }
         }
-        let lg = jo.lin.apply(hrows.view_of(), nh)
+        let lg = jo.project(hrows.view_of(), nh)
         let vn = lg.len() / nh
 
         // Keep top `beam` candidates: (score, hi, k, tok_logp, next_node, next_acc)
@@ -761,18 +784,49 @@ priv fn Model.beam_rnnt(m: Model, enc: [f32], t: u64, lang: u64, beam: u64, bias
     hyps[best_i].toks.clone()
 }
 
+// A token sequence determines decoder state, independent of its frame alignment.
+// Intern each extension once per utterance. Zero is the root and the empty link.
+@derive(Copy)
+priv struct TdtPrefix {
+    pub parent: u64 = 0
+    pub child: u64 = 0
+    pub sibling: u64 = 0
+    pub id: u32 = 0
+    pub state: u64 = 0
+}
+
+priv fn extend_prefix(mut prefixes: Vec<TdtPrefix>, parent: u64, id: u32) -> u64 {
+    let first = prefixes[parent].child
+    let pos = first
+    while pos != 0 {
+        if prefixes[pos].id == id { return pos }
+        pos = prefixes[pos].sibling
+    }
+    let idx = prefixes.len()
+    prefixes.push(TdtPrefix { parent, sibling: first, id })
+    prefixes[parent].child = idx
+    idx
+}
+
+// Keep the original alignment of the first path when equivalent scores merge.
+@derive(Copy)
+priv struct TdtPath {
+    pub prev: u64
+    pub token: Token
+}
+
+@derive(Copy)
 priv struct TdtHyp {
-    pub dec: Decoding
+    pub prefix: u64
+    pub path: u64
     pub logp: f32
-    pub toks: Vec<Token>
-    pub pending: bool        // its last token hasn't gone through the decoder yet
     pub bias_node: u64
     pub bias_acc: f32
 }
 
 priv fn merge_tdt(mut list: Vec<TdtHyp>, move hy: TdtHyp) {
     for i in 0u64..list.len() {
-        if same_toks(list[i].toks.view_of(), hy.toks.view_of()) {
+        if list[i].prefix == hy.prefix {
             let a = std.f32.max(list[i].logp, hy.logp)
             let b = std.f32.min(list[i].logp, hy.logp)
             list[i].logp = a + std.f32.ln(1.0f32 + std.f32.exp(b - a))
@@ -780,21 +834,6 @@ priv fn merge_tdt(mut list: Vec<TdtHyp>, move hy: TdtHyp) {
         }
     }
     list.push(move hy)
-}
-
-priv fn Model.catch_up(m: Model, mut hy: TdtHyp) needs { Blas } {
-    if !hy.pending { return }
-    hy.pending = false
-    let id = hy.toks[hy.toks.len() - 1].id
-    m.advance(mut hy.dec, id)
-}
-
-priv fn log_softmax(v: [f32]) -> Vec<f32> {
-    let top = v[argmax_from(v, 0)]
-    let lse = log_sum_exp(v, top)
-    let out = Vec.with_capacity<f32>(v.len())
-    for x in v { out.push(x - lse) }
-    out
 }
 
 /// The places of the `n` highest values, highest first.
@@ -826,7 +865,10 @@ priv fn Model.beam_tdt(m: Model, dur: Linear, enc: [f32], t: u64, lang: u64, bea
     // the last bucket is for hypotheses past the end
     let buckets: Vec<Vec<TdtHyp>> = []
     for _ in 0u64..t + 1 { buckets.push([]) }
-    buckets[0].push(TdtHyp { dec: m.new_decoding(lang), logp: 0.0f32, toks: [], pending: false, bias_node: 0, bias_acc: 0.0f32 })
+    let prefixes: Vec<TdtPrefix> = [TdtPrefix {}]
+    let states: Vec<Decoding> = [m.new_decoding(lang)]
+    let paths: Vec<TdtPath> = []
+    buckets[0].push(TdtHyp { prefix: 0, path: 0, logp: 0.0f32, bias_node: 0, bias_acc: 0.0f32 })
     for i in 0u64..t {
         let cur = std.mem.take(mut buckets[i])
         for _ in 0u64..TDT_MAX_SYM + 1 {
@@ -834,47 +876,66 @@ priv fn Model.beam_tdt(m: Model, dur: Linear, enc: [f32], t: u64, lang: u64, bea
             let scores: Vec<f32> = []
             for hy in cur { scores.push(hy.logp) }
             let kept: Vec<TdtHyp> = []
-            for k in top_places(scores.view_of(), beam) { kept.push(cur[k].clone()) }
+            for k in top_places(scores.view_of(), beam) { kept.push(cur[k]) }
             let n = kept.len()
             let rows = Vec.filled<f32>(n * jd, 0.0f32)
             for h in 0u64..n {
-                m.catch_up(mut kept[h])
-                for c in 0u64..jd { rows[h * jd + c] = std.f32.tanh(ep[i * jd + c] + kept[h].dec.out[c]) }
+                let key = kept[h].prefix
+                // Only materialize states that survive pruning. The parent was
+                // evaluated before it could generate this extension.
+                if key != 0 && prefixes[key].state == 0 {
+                    let dec = states[prefixes[prefixes[key].parent].state].clone()
+                    // Only the most recent context window feeds the convolution.
+                    if dec.ctx.len() >= m.context {
+                        for j in 1u64..m.context { dec.ctx[j - 1] = dec.ctx[j] }
+                        dec.ctx.truncate(m.context - 1)
+                    }
+                    m.advance(mut dec, prefixes[key].id)
+                    prefixes[key].state = states.len()
+                    states.push(move dec)
+                }
+                let state = prefixes[key].state
+                for c in 0u64..jd { rows[h * jd + c] = std.f32.tanh(ep[i * jd + c] + states[state].out[c]) }
             }
-            let lt_all = jo.lin.apply(rows.view_of(), n)
+            let lt_all = jo.project(rows.view_of(), n)
             let ld_all = dur.apply(rows.view_of(), n)
             let vn = lt_all.len() / n
             let dn = ld_all.len() / n
             let stay: Vec<TdtHyp> = []   // tokens without duration: the same frame again
             for h in 0u64..n {
-                let lt = log_softmax(lt_all.view_of()[h * vn..(h + 1) * vn])
-                let ld = log_softmax(ld_all.view_of()[h * dn..(h + 1) * dn])
+                let lt = lt_all.view_of()[h * vn..(h + 1) * vn]
+                let ld = ld_all.view_of()[h * dn..(h + 1) * dn]
+                let tz = log_sum_exp(lt, lt[argmax_from(lt, 0)])
+                let dz = log_sum_exp(ld, ld[argmax_from(ld, 0)])
                 let bnode = kept[h].bias_node
                 let bacc = kept[h].bias_acc
-                let adj = if use_bias {
+                let best = if use_bias {
                     let v = Vec.with_capacity<f32>(vn)
                     for k in 0u64..vn {
                         let id = jo.ids[k]
                         let (_, _, bd) = if id != 0 { bias.step(bnode, bacc, id) } else { (bnode, bacc, 0.0f32) }
-                        v.push(lt[k] + bd)
+                        v.push((lt[k] - tz) + bd)
                     }
-                    v
+                    top_places(v.view_of(), beam)
                 } else {
-                    lt.clone()
+                    top_places(lt, beam)
                 }
                 let pairs: Vec<(u64, u64)> = []
                 let sums: Vec<f32> = []
-                for k in top_places(adj.view_of(), beam) {
+                for k in best {
+                    let id = jo.ids[k]
+                    let (_, _, bd) = if use_bias && id != 0 { bias.step(bnode, bacc, id) } else { (bnode, bacc, 0.0f32) }
+                    let score = (lt[k] - tz) + bd
                     for d in 0u64..dn {
                         // a blank always moves on
                         if jo.ids[k] == 0 && d == 0 { continue }
                         pairs.push((k, d))
-                        sums.push(adj[k] + ld[d])
+                        sums.push(score + (ld[d] - dz))
                     }
                 }
                 for c in top_places(sums.view_of(), beam) {
                     let (k, d) = pairs[c]
-                    let nh = kept[h].clone()
+                    let nh = kept[h]
                     nh.logp += sums[c]
                     if jo.ids[k] != 0 {
                         if use_bias {
@@ -882,8 +943,10 @@ priv fn Model.beam_tdt(m: Model, dur: Linear, enc: [f32], t: u64, lang: u64, bea
                             nh.bias_node = nn
                             nh.bias_acc = na
                         }
-                        nh.toks.push(Token { id: jo.ids[k], frame: i.to_u32(), logp: lt[k] })
-                        nh.pending = true
+                        nh.prefix = extend_prefix(mut prefixes, nh.prefix, jo.ids[k])
+                        let token = Token { id: jo.ids[k], frame: i.to_u32(), logp: lt[k] - tz }
+                        paths.push(TdtPath { prev: nh.path, token })
+                        nh.path = paths.len()
                     }
                     if d == 0 { merge_tdt(mut stay, move nh) } else { merge_tdt(mut buckets[std.num.min(i + d, t)], move nh) }
                 }
@@ -891,16 +954,20 @@ priv fn Model.beam_tdt(m: Model, dur: Linear, enc: [f32], t: u64, lang: u64, bea
             cur = move stay
         }
         // still on this frame after that many tokens: on by one
-        for hy in cur {
-            let nh = hy.clone()
-            m.catch_up(mut nh)
-            merge_tdt(mut buckets[i + 1], move nh)
-        }
+        for hy in cur { merge_tdt(mut buckets[i + 1], hy) }
     }
     let ends: Vec<f32> = []
     for hy in buckets[t] { ends.push(hy.logp - hy.bias_acc) }
     if ends.is_empty() { return [] }
-    buckets[t][argmax_from(ends.view_of(), 0)].toks.clone()
+    let path = buckets[t][argmax_from(ends.view_of(), 0)].path
+    let reversed: Vec<Token> = []
+    while path != 0 {
+        reversed.push(paths[path - 1].token)
+        path = paths[path - 1].prev
+    }
+    let tokens = Vec.with_capacity<Token>(reversed.len())
+    for i in 0u64..reversed.len() { tokens.push(reversed[reversed.len() - 1 - i]) }
+    tokens
 }
 
 pub fn Model.encode_full(m: Model, feats: [f32], t: u64, lang: u64) -> (Vec<f32>, u64) needs { Blas } {
@@ -1059,4 +1126,42 @@ pub fn has_last_char_in(w: str, set: str) -> bool {
     let at = w.len() - 1
     while at > 0 && w.byte(at) & 192 == 128 { at -= 1 }
     set.contains(w[at..w.len()])
+}
+
+test "TDT merges identical token histories and keeps the first alignment" {
+    let prefixes: Vec<TdtPrefix> = [TdtPrefix {}]
+    let a = extend_prefix(mut prefixes, 0, 7)
+    let b = extend_prefix(mut prefixes, 0, 8)
+    let ab = extend_prefix(mut prefixes, a, 8)
+    assert(ab != b)
+    assert(extend_prefix(mut prefixes, 0, 7) == a)
+    assert(extend_prefix(mut prefixes, a, 8) == ab)
+    let bucket: Vec<TdtHyp> = []
+    let first = TdtHyp { prefix: ab, path: 1, logp: -1.0f32, bias_node: 0, bias_acc: 0.0f32 }
+    merge_tdt(mut bucket, first)
+    let other = first
+    other.path = 2
+    merge_tdt(mut bucket, other)
+    assert(bucket.len() == 1 && bucket[0].path == 1)
+    assert(bucket[0].logp > -0.307f32 && bucket[0].logp < -0.306f32)
+    other.prefix = b
+    merge_tdt(mut bucket, other)
+    assert(bucket.len() == 2)
+}
+
+test "joiner layouts preserve vocabulary order and per-token bias" {
+    provide { Blas } {
+        let jo = LangJoinerOut {
+            weights: [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32],
+            bias: [1.0f32, 0.0f32, -1.0f32], ids: [0u32, 4u32, 5u32],
+            input_dim: 2, transposed: false
+        }
+        let x: Vec<f32> = [1.0f32, 0.0f32, 0.0f32, 1.0f32]
+        let orig = jo.project(x.view_of(), 2)
+        jo.weights = transpose_2d(jo.weights.view_of(), 3, 2)
+        jo.transposed = true
+        let out = jo.project(x.view_of(), 2)
+        assert(out.len() == 6 && out[0] == 2.0f32 && out[5] == 5.0f32)
+        for i in 0u64..6 { assert(orig[i] == out[i]) }
+    }
 }

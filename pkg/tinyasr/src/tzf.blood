@@ -3,7 +3,15 @@ namespace tinyasr
 // TZF1..TZF7 binary model reader + INT4/INT8/F32 weight representation +
 // Apple Accelerate AMX-accelerated GEMM & pure Blood quantized matmul kernels + activations.
 
-pub extern service Blas {
+pub shareable extern service Blas {
+    fn stack(@ptr w: [f32], count: u64, @ptr pe: [f32], pos: u64, t: u64, dim: u64, @ptr mut x: [f32]) -> i32 = "rc_stack"
+    fn release_cache() = "rc_release_cache"
+    fn zap(@ptr w: [f32], count: u64, @ptr basis: [f32], t: u64, dim: u64, @ptr src: [f32], @ptr mut bypass: [f32]) -> i32 = "rc_zap"
+    fn embed(zap: u64, t: u64, h: u64, @ptr x: [f32],
+        @ptr w0: [f32], @ptr b0: [f32], @ptr w1: [f32], @ptr b1: [f32],
+        @ptr w2: [f32], @ptr b2: [f32], @ptr dw: [f32], @ptr db: [f32],
+        @ptr p1: [f32], @ptr pb1: [f32], @ptr p2: [f32], @ptr pb2: [f32],
+        @ptr mut out: [f32]) -> i32 = "rc_embed"
     // cblas_sgemm(Order=101 RowMajor, TransA=111 NoTrans, TransB=112 Trans,
     //             M, N, K, alpha, A, lda, B, ldb, beta, C, ldc)
     fn sgemm(

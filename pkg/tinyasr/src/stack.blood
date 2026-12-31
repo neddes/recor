@@ -1,0 +1,92 @@
+namespace tinyasr
+
+// One immutable sequence per stack. Matrices are output-major, followed by bias.
+priv fn pack_linear(mut v: Vec<f32>, a: Linear) {
+    let l = a.unpacked()
+    if l.w is .F32 { data, .. } {
+        for x in data { v.push(x) }
+    }
+    for x in a.bias { v.push(x) }
+}
+
+priv fn pack_conv(mut v: Vec<f32>, c: ZipConv) {
+    pack_linear(mut v, c.inp)
+    for x in c.causal_w { v.push(x) }
+    for x in c.causal_b { v.push(x) }
+    for x in c.chunk_w { v.push(x) }
+    for x in c.chunk_b { v.push(x) }
+    for x in c.scale { v.push(x) }
+    pack_linear(mut v, c.out)
+}
+
+priv fn pack_stack(layers: [ZipLayer]) -> Vec<f32> {
+    let v: Vec<f32> = []
+    for l in layers {
+        let d = l.conv1.dim
+        if d > 512 || d % 16 != 0 || l.attn.qd != 32 || l.attn.pd != 4 || l.attn.heads > 8 { return [] }
+        for n in [d, l.attn.heads, l.conv1.kernel, l.ff1.inp.out_dim(), l.ff2.inp.out_dim(), l.ff3.inp.out_dim(), l.sa1.inp.out_dim(), l.sa2.inp.out_dim()] {
+            if n > 2048 { return [] }
+            v.push(n.to_f32())
+        }
+        pack_linear(mut v, l.attn.in_proj)
+        pack_linear(mut v, l.attn.pos)
+        pack_linear(mut v, l.ff1.inp)
+        pack_linear(mut v, l.ff1.out)
+        pack_linear(mut v, l.nonlin.inp)
+        pack_linear(mut v, l.nonlin.out)
+        pack_linear(mut v, l.sa1.inp)
+        pack_linear(mut v, l.sa1.out)
+        pack_conv(mut v, l.conv1)
+        pack_linear(mut v, l.ff2.inp)
+        pack_linear(mut v, l.ff2.out)
+        for x in l.bypass_mid { v.push(x) }
+        pack_linear(mut v, l.sa2.inp)
+        pack_linear(mut v, l.sa2.out)
+        pack_conv(mut v, l.conv2)
+        pack_linear(mut v, l.ff3.inp)
+        pack_linear(mut v, l.ff3.out)
+        for x in l.norm.bias { v.push(x) }
+        for x in l.bypass { v.push(x) }
+        v.push(l.norm.scale)
+    }
+    v
+}
+
+priv fn backend_linear(move lin: Linear, gpu: bool) -> Linear {
+    if gpu { return lin.unpacked() }
+    lin
+}
+
+// Dutch Zapformer uses four 48-wide query heads and four 64-wide values.
+priv fn pack_zap(layers: [ZapLayer], scales: [f32]) -> Vec<f32> {
+    let v: Vec<f32> = []
+    for i in 0u64..layers.len() {
+        let l = layers[i]
+        let a = l.attn
+        if a.heads != 4 || a.qd != 48 || a.pd != 4 || a.vd != 64 { return [] }
+        let k = if l.conv is .Some(cv) { cv.kernel } else { 0u64 }
+        let f = l.ff1.in_proj.out_dim()
+        let g = if l.ff2 is .Some(ff) { ff.in_proj.out_dim() } else { 0u64 }
+        if f > 4096 || g > 4096 || f % 4 != 0 || g % 4 != 0 { return [] }
+        for x in [k.to_f32(), f.to_f32(), g.to_f32(), scales[i + 1], a.in_norm.scale, a.in_norm.eps2,
+                  l.norm.scale, l.norm.offset, l.norm.ballast_frames, l.norm.ballast_sum] { v.push(x) }
+        pack_linear(mut v, l.ff1.in_proj)
+        pack_linear(mut v, l.ff1.out_proj)
+        pack_linear(mut v, a.qkp_in_proj)
+        for x in a.rel_w { v.push(x) }
+        pack_linear(mut v, a.vg_in_proj)
+        for x in a.wm_w { v.push(x) }
+        pack_linear(mut v, a.out_proj)
+        if l.conv is .Some(c) {
+            pack_linear(mut v, c.in_proj)
+            for x in c.dw_w { v.push(x) }
+            for x in c.wm_w { v.push(x) }
+            pack_linear(mut v, c.out_proj)
+        }
+        if l.ff2 is .Some(ff) {
+            pack_linear(mut v, ff.in_proj)
+            pack_linear(mut v, ff.out_proj)
+        }
+    }
+    v
+}

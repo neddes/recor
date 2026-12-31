@@ -371,6 +371,7 @@ priv fn downsample_rows(x: [f32], t: u64, d: u64, w: [f32]) -> (Vec<f32>, u64) {
 }
 
 priv struct ZipStack {
+    pub packed: Vec<f32>
     pub layers: Vec<ZipLayer>
     pub dim: u64
     pub ds: u64
@@ -383,7 +384,7 @@ priv fn empty_layer_state() -> ZipLayerState {
 }
 
 priv fn run_zip_layers(
-    layers: [ZipLayer], mut x: Vec<f32>, t: u64,
+    packed: [f32], layers: [ZipLayer], mut x: Vec<f32>, t: u64,
     mut states: [ZipLayerState], use_cache: bool, left: u64, masked: [bool], pos_dim: u64,
 ) needs { Blas } {
     let np = left + 2 * t - 1
@@ -391,6 +392,9 @@ priv fn run_zip_layers(
     let center = (left + t - 1).to_f32()
     for i in 0u64..np {
         rel_pe(i.to_f32() - center, pos_dim, mut pe.items.slice_mut(i * pos_dim, (i + 1) * pos_dim))
+    }
+    if !use_cache && left == 0 && !packed.is_empty() && t > 0 && t <= 1200 && x.len() == t * layers[0].conv1.dim {
+        if Blas.stack(packed, packed.len(), pe.view_of(), pos_dim, t, x.len() / t, mut x.items.slice_mut(0, x.len())) == 1 { return }
     }
     for li in 0u64..layers.len() {
         if use_cache {
@@ -415,13 +419,13 @@ priv fn ZipStack.forward(
     }
     if st.ds == 1 {
         for _ in 0u64..t { masked.push(false) }
-        run_zip_layers(st.layers.view_of(), mut x, t, mut states, use_cache, left, masked.view_of(), pos_dim)
+        run_zip_layers(st.packed.view_of(), st.layers.view_of(), mut x, t, mut states, use_cache, left, masked.view_of(), pos_dim)
         return
     }
     let orig = x.clone()
     let (y, dt) = downsample_rows(x.view_of(), t, d, st.down.view_of())
     for _ in 0u64..dt { masked.push(false) }
-    run_zip_layers(st.layers.view_of(), mut y, dt, mut states, use_cache, left, masked.view_of(), pos_dim)
+    run_zip_layers(st.packed.view_of(), st.layers.view_of(), mut y, dt, mut states, use_cache, left, masked.view_of(), pos_dim)
     let up = Vec.filled<f32>(t * d, 0.0f32)
     for i in 0u64..t {
         let src = (i / st.ds) * d
@@ -469,6 +473,7 @@ priv fn zip_conv3(
 }
 
 priv struct ZipEmbed {
+    pub accelerated: bool
     pub c0: Linear
     pub c1: Linear
     pub c2: Linear
@@ -529,7 +534,7 @@ pub struct ZipEncoder {
     pub enc_dim: u64
 }
 
-pub fn ZipEncoder.load(w: Tensors) -> ZipEncoder fails { ModelError } {
+pub fn ZipEncoder.load(w: Tensors, gpu: bool) -> ZipEncoder fails { ModelError } {
     let ns = w.cfg_u64("n_stacks", 1, 16)?
     let pos_dim = w.cfg_u64("pos_dim", 2, 1024)?
     let stacks: Vec<ZipStack> = []
@@ -594,7 +599,8 @@ pub fn ZipEncoder.load(w: Tensors) -> ZipEncoder fails { ModelError } {
         }
         let down: Vec<f32> = if ds == 1 { [] } else { softmax_vec(w.vec_f32("encoder.encoders.$s.downsample.bias", ds)?.view_of()) }
         let combine: Vec<f32> = if ds == 1 { [] } else { w.vec_f32("encoder.encoders.$s.out_combiner.bypass_scale", dim)? }
-        stacks.push(ZipStack { layers, dim, ds, down, combine })
+        let packed: Vec<f32> = if gpu { pack_stack(layers.view_of()) } else { [] }
+        stacks.push(ZipStack { packed, layers, dim, ds, down, combine })
     }
 
     let d0 = stacks[0].dim
@@ -613,14 +619,15 @@ pub fn ZipEncoder.load(w: Tensors) -> ZipEncoder fails { ModelError } {
             ow_perm.push(ow[j * ok + src_p])
         }
     }
-    let pw1 = w.linear("encoder_embed.convnext.pointwise_conv1", true, 0, ZIP_C3)?
+    let pw1 = backend_linear(w.linear("encoder_embed.convnext.pointwise_conv1", true, 0, ZIP_C3)?, gpu)
     let embed = ZipEmbed {
+        accelerated: gpu,
         c0: w.conv_linear("encoder_embed.conv.0", 8, 1)?
         c1: w.conv_linear("encoder_embed.conv.4", 32, 8)?
         c2: w.conv_linear("encoder_embed.conv.7", ZIP_C3, 32)?
         dw_w: transpose_2d(w.vec_f32("encoder_embed.convnext.depthwise_conv.weight", ZIP_C3 * 49)?.view_of(), ZIP_C3, 49)
         dw_b: w.vec_f32("encoder_embed.convnext.depthwise_conv.bias", ZIP_C3)?
-        pw2: w.linear("encoder_embed.convnext.pointwise_conv2", true, ZIP_C3, pw1.out_dim())?
+        pw2: backend_linear(w.linear("encoder_embed.convnext.pointwise_conv2", true, ZIP_C3, pw1.out_dim())?, gpu)
         pw1,
         out: Linear { w: Weight.F32 { data: ow_perm, n: d0, k: ok }, bias: w.vec_f32("encoder_embed.out.bias", d0)? }
         norm: BiasNorm.load(w, "encoder_embed.out_norm", d0)?
@@ -701,10 +708,32 @@ priv fn ZipEncoder.encode_stacks(
     downsample_rows(full.view_of(), t, od, enc.out_down.view_of())
 }
 
+priv fn ZipEmbed.gpu(emb: ZipEmbed, feats: [f32], t: u64) -> Option<Vec<f32>> needs { Blas } {
+    if !emb.accelerated || t < 32 || t > 4096 || feats.len() != t * 80 { return .None }
+    let .F32 { data: a, .. } = emb.c0.w else { return .None }
+    let .F32 { data: b, .. } = emb.c1.w else { return .None }
+    let .F32 { data: c, .. } = emb.c2.w else { return .None }
+    let .F32 { data: d, .. } = emb.pw1.w else { return .None }
+    let .F32 { data: e, .. } = emb.pw2.w else { return .None }
+    let tc = (t - 5) / 2 - 1
+    let y = Vec.filled<f32>(tc * ZIP_FW * ZIP_C3, 0.0f32)
+    let ok = Blas.embed(0, t, emb.pw1.out_dim(), feats,
+        a.view_of(), emb.c0.bias.view_of(), b.view_of(), emb.c1.bias.view_of(),
+        c.view_of(), emb.c2.bias.view_of(), emb.dw_w.view_of(), emb.dw_b.view_of(),
+        d.view_of(), emb.pw1.bias.view_of(), e.view_of(), emb.pw2.bias.view_of(),
+        mut y.items.slice_mut(0, y.len()))
+    if ok == 0 { return .None }
+    .Some(y)
+}
+
 pub fn ZipEncoder.encode_full(enc: ZipEncoder, feats: [f32], t: u64, lang_vec: [f32]) -> (Vec<f32>, u64) needs { Blas } {
     if t < 7 { return ([], 0) }
-    let (rows, tc) = enc.embed.convs(feats, t, 3)
-    let cn = enc.embed.convnext(rows.view_of(), tc + 6)
+    let (cn, tc) = if enc.embed.gpu(feats, t) is .Some(y) {
+        (y, (t - 5) / 2 - 1)
+    } else {
+        let (rows, frames) = enc.embed.convs(feats, t, 3)
+        (enc.embed.convnext(rows.view_of(), frames + 6), frames)
+    }
     let e = enc.embed.finish(cn.view_of(), tc)
     let ld = lang_vec.len()
     for i in 0u64..tc {

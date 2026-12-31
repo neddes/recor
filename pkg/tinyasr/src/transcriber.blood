@@ -21,6 +21,7 @@ priv const LAG: f32 = 0.32f32            // how long after its sound a word is w
 priv const WORD_LEAD: f32 = 0.28f32     // `Word.start` is this much before its first token
 
 pub struct Transcriber {
+    skip_turn_probe: bool = false
     cur: u64                            // the last sentence's language: an index into Recognizer.tongues
     beam: u64
     audio: Vec<f32>
@@ -413,7 +414,7 @@ pub fn Transcriber.next(mut t: Transcriber, r: Recognizer, vad: Vad) -> Option<S
                 if resumes { seam = true; break }
                 if !t.eof && b + LONG - SEAM > n { return .None }
             }
-            if quiet == PAUSE && m.has_head() {
+            if !t.skip_turn_probe && quiet == PAUSE && m.has_head() {
                 if !t.eof && b + PAUSE + LOOKAHEAD > n { return .None }
                 let still = true
                 for f in b..std.num.min(b + PAUSE, n) { if t.voiced_at(f) { still = false } }
@@ -519,7 +520,11 @@ pub fn Transcriber.open_seconds(t: Transcriber) -> f64 {
 }
 
 /// Transcribes a WAV file. Also returns its length in seconds. `first`: see `Transcriber.new`.
-pub fn transcribe_wav(r: Recognizer, vad: Vad, path: str, first: u64, beam: u64) -> (Vec<SegmentResult>, f64) needs { std.sys.Fs, Blas } fails { ModelError } {
+pub fn transcribe_wav(r: Recognizer, vad: Vad, path: str, first: u64, beam: u64, fast: bool) -> (Vec<SegmentResult>, f64) needs { std.sys.Fs, std.tasks.Tasks, Blas } fails { ModelError } {
+    // Language switching depends on the preceding speech history.
+    if fast && r.tongues.len() == 1 {
+        return batch_wav(r, vad, path, beam)?
+    }
     let t = Transcriber.new(first, beam)
     let out: Vec<SegmentResult> = []
     let n: u64 = 0
@@ -586,4 +591,77 @@ pub fn SpeechProbe.push(mut p: SpeechProbe, vad: Vad, pcm: [f32]) needs { Blas }
         at += VAD_CHUNK
     }
     p.rest = p.rest.slice(at, p.rest.len())
+}
+
+/// Search from 14 to 19 seconds so a piece fits in one encoder window.
+/// Cut at the center of the quietest 240 ms, on a 40 ms frame.
+priv fn quiet_cut(x: [f32]) -> u64 {
+    let best = 350u64
+    let low = std.f32.MAX
+    for f in 350u64..476 {
+        let energy = 0.0f32
+        for i in (f - 3) * FR..(f + 3) * FR { energy += x[i] * x[i] }
+        if energy < low { low = energy; best = f }
+    }
+    best * FR
+}
+
+priv struct Piece { pcm: Vec<f32>, offset: u64 }
+
+priv fn decode_piece(p: Piece, r: Recognizer, vad: Vad, beam: u64) -> Vec<SegmentResult> needs { Blas } {
+    let t = Transcriber.new(0, beam)
+    // The entire piece is available. Avoid encoding each prefix to predict a turn.
+    t.skip_turn_probe = true
+    t.push(p.pcm.view_of())
+    t.finish()
+    let shift = p.offset.to_f32() / SAMPLE_RATE.to_f32()
+    let out: Vec<SegmentResult> = []
+    while t.next(r, vad) is .Some(s) {
+        s.start += shift
+        s.end += shift
+        for i in 0u64..s.words.len() {
+            s.words[i].start += shift
+            s.words[i].end += shift
+        }
+        out.push(s)
+    }
+    out
+}
+
+/// Bound buffered audio independently of file length. Workers share read-only
+/// models and own their VAD and decoder state. par_map returns file order.
+priv fn batch_wav(r: Recognizer, vad: Vad, path: str, beam: u64) -> (Vec<SegmentResult>, f64) needs { std.sys.Fs, std.tasks.Tasks, Blas } fails { ModelError } {
+    let wav = WavReader.open(path)?
+    defer { WavReader.close(move wav) }
+    let buf: Vec<f32> = []
+    let pieces: Vec<Piece> = []
+    let out: Vec<SegmentResult> = []
+    let offset = 0u64
+    loop {
+        let pcm = wav.next()?
+        let eof = pcm.is_empty()
+        for v in pcm { buf.push(v) }
+        if !eof && buf.len() < CAP * FR { continue }
+        if !buf.is_empty() {
+            let cut = if eof { buf.len() } else { quiet_cut(buf.view_of()) }
+            pieces.push(Piece { pcm: buf.slice(0, cut), offset })
+            offset += cut
+            buf = buf.slice(cut, buf.len())
+        }
+        if pieces.len() == 8 || eof {
+            let groups = std.tasks.par_map(pieces.view_of()) { p => decode_piece(p, r, vad, beam) }
+            for group in groups { for s in group { out.push(s.clone()) } }
+            pieces = []
+        }
+        if eof { break }
+    }
+    (out, offset.to_f64() / SAMPLE_RATE.to_f64())
+}
+
+test "batch cut centers a quiet gap and leaves an exact remainder" {
+    let x = Vec.filled<f32>(CAP * FR, 0.25f32)
+    for i in 417 * FR..423 * FR { x[i] = 0.0f32 }
+    assert(quiet_cut(x.view_of()) == 420 * FR)
+    for i in 0u64..x.len() { x[i] = 0.0f32 }
+    assert(quiet_cut(x.view_of()) == 350 * FR)
 }

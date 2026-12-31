@@ -12,6 +12,7 @@ pub struct CliReq {
     pub lang: str = ""
     pub template: str = ""
     pub title: str = ""
+    pub fast: bool = false
     pub beam: u32 = 4
     pub json_out: bool = false
     pub no_wait: bool = false
@@ -68,7 +69,7 @@ pub fn usage_text() -> str {
           recor prompt show ["<title>"] | dismiss     The "meeting detected" pill (macOS)
           recor import <audio file> [--title "<title>"] [--lang auto|en|nl|…] [--no-wait]
                                                       Make a note of it and print its transcript
-          recor transcribe <audio file> [--lang auto|en|nl|…] [--beam 1-8]
+          recor transcribe <audio file> [--lang auto|en|nl|…] [--beam 1-8] [--fast]
                                                       Only print the text
           recor notes list [--today]                  List notes (newest first)
           recor notes latest [--deduplicate]          Show the most recent note
@@ -146,7 +147,7 @@ pub fn command_help(cmd: str, sub: str) -> str {
         return "usage: recor import <audio file> [--title \"<title>\"] [--lang auto|en|nl|…] [--no-wait] [--json]\n\nTranscribe an audio or video file into a new note.\nOn Linux it also takes --beam 1-8; on the Mac the app transcribes it with your Decoding setting.\n"
     }
     if cmd == "transcribe" {
-        return "usage: recor transcribe <audio file> [--lang auto|en|nl|…] [--beam 1-8] [--json]\n\nTranscribe an audio or video file and print only the text.\n"
+        return "usage: recor transcribe <audio file> [--lang auto|en|nl|…] [--beam 1-8] [--fast] [--json]\n\nTranscribe an audio or video file and print only the text.\n--fast processes single-language files in parallel. Use --lang en to select English. Word choices and timestamps can change.\n"
     }
     if cmd == "status" {
         return "usage: recor status [--json]\n\nShow what Recor is doing, active sources and detected calls.\n"
@@ -167,7 +168,7 @@ pub fn command_help(cmd: str, sub: str) -> str {
         return "usage: recor models list | download <pack> [--json]\n\nList or download local TinyASR speech model packs.\n"
     }
     if cmd == "config" {
-        return "usage: recor config [get | set <key> <value> | reset] [--json]\n\nInspect, update or reset Recor settings.\nKeys: language, mixed_languages, beam_width, default_template, detect_meetings, auto_enhance_on_stop.\n"
+        return "usage: recor config [get | set <key> <value> | reset] [--json]\n\nInspect, update or reset Recor settings.\nKeys: language, mixed_languages, gpu_acceleration, beam_width, default_template, detect_meetings, auto_enhance_on_stop.\n"
     }
     if cmd == "vocab" {
         return "usage: recor vocab [list | add \"<term>\" | remove \"<term>\" | clear] [--json]\n\nManage your local vocabulary of names, companies and technical terms.\n"
@@ -181,7 +182,7 @@ priv fn flag_takes_value(flag: str) -> bool {
 }
 
 priv fn is_known_bool_flag(flag: str) -> bool {
-    flag == "--json" || flag == "--no-wait" || flag == "--today" || flag == "--fuzzy"
+    flag == "--fast" || flag == "--json" || flag == "--no-wait" || flag == "--today" || flag == "--fuzzy"
         || flag == "--deduplicate" || flag == "--raw" || flag == "--help" || flag == "-h"
 }
 
@@ -198,7 +199,7 @@ priv fn validate_flag_for_cmd(cmd: str, sub: str, flag: str) fails { CliArgError
     } else if cmd == "import" {
         flag == "--lang" || flag == "--title" || flag == "--beam" || flag == "--no-wait"
     } else if cmd == "transcribe" {
-        flag == "--lang" || flag == "--beam"
+        flag == "--lang" || flag == "--beam" || flag == "--fast"
     } else if cmd == "enhance" {
         flag == "--template"
     } else if cmd == "ask" {
@@ -250,6 +251,7 @@ pub fn parse_cli_args(args: [str]) -> CliReq fails { CliArgError } {
             if is_known_bool_flag(a) {
                 seen_flags.push(a.clone())
                 if a == "--no-wait" { req.no_wait = true }
+                else if a == "--fast" { req.fast = true }
                 else if a == "--today" { req.today = true }
                 else if a == "--fuzzy" { req.fuzzy = true }
                 else if a == "--deduplicate" { req.deduplicate = true }

@@ -451,11 +451,15 @@ pub fn launch_at_login_plist(label_id: str, on: bool) needs { AppKit } {
         return
     }
     make_dirs(dir)
-    let exe = msg(msg(cls(c"NSBundle"), c"mainBundle"), c"executablePath")
+    let bundle = msg(cls(c"NSBundle"), c"mainBundle")
+    let exe = msg(bundle, c"executablePath")
     if msg(exe, c"length") == 0 { return }
     let d = dict()
     put(d, lit(c"Label"), ns(label_id))
     put(d, lit(c"ProgramArguments"), array([exe]))
+    // launchd runs the executable directly, bypassing Launch Services.
+    let env = msg1(bundle, c"objectForInfoDictionaryKey:", lit(c"LSEnvironment"))
+    if env != 0 { put(d, lit(c"EnvironmentVariables"), env) }
     put(d, lit(c"RunAtLoad"), yes())
     put(d, lit(c"KeepAlive"), msg1(cls(c"NSNumber"), c"numberWithBool:", 0))
     call2(d, c"writeToFile:atomically:", ns(file), 1)

@@ -403,7 +403,7 @@ priv fn cli_import(req: CliReq) -> (u8, str) needs { std.sys.Stdio, std.sys.Env,
 }
 
 /// Runs a command in this process and returns its exit code and output.
-pub fn run_cli(req: CliReq) -> (u8, str) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Process, macui.AppKit, RecorSys, tinyasr.Blas } {
+pub fn run_cli(req: CliReq) -> (u8, str) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Process, macui.AppKit, RecorSys, std.tasks.Tasks, tinyasr.Blas } {
     if req.cmd == "status" { return ask_app(req) ?? (0, status_text(status_now(), req.json_out)) }
     if req.cmd == "record" {
         if req.sub == "start" { return cli_record_start(req) }
@@ -607,7 +607,7 @@ pub fn run_self_shot(dir: str, as_json: bool) -> (u8, str) needs { std.sys.Env, 
 }
 
 /// `recor transcribe`: the text of a WAV file, without a note.
-priv fn transcribe_file(req: CliReq, path: str, s: Settings) -> (u8, str) needs { std.sys.Env, std.sys.Fs, macui.AppKit, tinyasr.Blas } {
+priv fn transcribe_file(req: CliReq, path: str, s: Settings) -> (u8, str) needs { std.sys.Env, std.sys.Fs, macui.AppKit, std.tasks.Tasks, tinyasr.Blas } {
     let home = recor_home()
     let lang = if req.lang.is_empty() { s.language.clone() } else { req.lang.clone() }
     let why_lang = validate_lang_arg(home, lang)
@@ -620,10 +620,11 @@ priv fn transcribe_file(req: CliReq, path: str, s: Settings) -> (u8, str) needs 
     }
     let langs = languages_for(home, lang, auto, s)
     let t0 = std.perf.now_ns()
-    let rec = load_recognizer(home, langs.view_of()) catch { tinyasr.ModelError { msg } => return err_out(msg, req.json_out) }
+    defer { if s.gpu_acceleration { tinyasr.Blas.release_cache() } }
+    let rec = load_recognizer(home, langs.view_of(), s.gpu_acceleration) catch { tinyasr.ModelError { msg } => return err_out(msg, req.json_out) }
     if !s.vocabulary.is_empty() { rec.set_vocabulary(s.vocabulary.view_of()) }
     let t2 = std.perf.now_ns()
-    let (segs, audio_s) = tinyasr.transcribe_wav(rec, vad, path, 0, req.beam.to_u64()) catch { tinyasr.ModelError { msg } => return err_out(msg, req.json_out) }
+    let (segs, audio_s) = tinyasr.transcribe_wav(rec, vad, path, 0, req.beam.to_u64(), req.fast) catch { tinyasr.ModelError { msg } => return err_out(msg, req.json_out) }
     let t3 = std.perf.now_ns()
     if !s.vocabulary.is_empty() {
         for i in 0u64..segs.len() {
@@ -648,7 +649,7 @@ priv fn transcribe_file(req: CliReq, path: str, s: Settings) -> (u8, str) needs 
     (0, "$full\n")
 }
 
-priv fn execute_cli_req(req: CliReq) -> (u8, str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, macui.AppKit, RecorSys, tinyasr.Blas } {
+priv fn execute_cli_req(req: CliReq) -> (u8, str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, macui.AppKit, RecorSys, std.tasks.Tasks, tinyasr.Blas } {
     let home = recor_home()
     let s = load_settings()
 
