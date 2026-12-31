@@ -96,7 +96,9 @@ recor notes clip --help                 # --help works on any command or subcomm
 
 In macOS Settings → TinyASR → Advanced, **GPU acceleration** enables Metal for supported Zipformer and Zapformer models, including English and Dutch. It applies when a recording, import or file transcription starts. The model weights use extra memory during transcription. Recor clears its Metal weight cache after the job. Linux uses CPU decoding.
 
-For completed files, `--fast` processes up to eight pieces in parallel. It cuts near pauses and skips live turn detection. This uses more memory and can change words, punctuation and timestamps near cuts. Select one language with `--lang en` or `--lang nl`. If Auto loads multiple languages, Recor keeps the sequential decoder to track language changes. Live calls and imports are unchanged.
+For completed files, `--fast` processes up to eight pieces in parallel. It cuts near pauses and skips live turn detection. This uses more memory and can change words, punctuation and timestamps near cuts. Select one language with `--lang en` or `--lang nl`. If Auto loads multiple languages, Recor keeps the sequential decoder to track language changes.
+
+On macOS, imports and recovered recordings use parallel processing automatically for each single-language channel with at least 20 seconds of audio. Live captions continue as before. When you stop, a channel with at least 40 seconds left to read finishes the open sentence near a pause and processes the remaining audio in parallel. Recor keeps completed lines and the original speaker labels. A shorter backlog stays on the live decoder. To use the parallel path when Auto loads multiple languages, select the recording language or turn off Mixed languages before starting.
 
 Run `python3 scripts/bench-transcribe.py call.wav --binary build/Recor.app/Contents/MacOS/recor` to compare both modes in English with beam width 4. The script times the full command, checks word times and checks that repeated runs produce the same segments.
 

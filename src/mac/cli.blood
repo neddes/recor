@@ -365,7 +365,7 @@ priv fn warn_not_enhanced(note: MeetingNote, why: str) needs { std.sys.Stdio, st
 }
 
 /// Makes a note of an audio file. The running app transcribes it; without one, this process does.
-priv fn cli_import(req: CliReq) -> (u8, str) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Process, macui.AppKit, RecorSys, tinyasr.Blas } {
+priv fn cli_import(req: CliReq) -> (u8, str) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Process, macui.AppKit, RecorSys, std.tasks.Tasks, tinyasr.Blas } {
     if req.arg1.is_empty() { return err_out("usage: recor import <audio file> [--title \"<title>\"] [--lang auto|en|nl|…] [--no-wait]", req.json_out) }
     if !req.arg2.is_empty() { return err_out("one file at a time (for a title use --title)", req.json_out) }
     let home = recor_home()

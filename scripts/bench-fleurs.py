@@ -78,20 +78,24 @@ def run(lang, mode, refs, repeats, beam=4):
     config.mkdir(parents=True)
     (config / "models").symlink_to(pathlib.Path.home() / ".config/recor/models")
     (config / "settings.json").write_text(
-        json.dumps({"gpu_acceleration": mode == "metal"})
+        json.dumps({
+            "gpu_acceleration": mode in ("metal", "import"),
+            "beam_width": beam,
+            "auto_enhance_on_stop": False,
+        })
     )
     env = dict(os.environ, RECOR_HOME=home.name, RECOR_METAL_STATS="1")
     cmd = [
         binary,
-        "transcribe",
+        "import" if mode == "import" else "transcribe",
         str(ROOT / f"{lang}.wav"),
         "--lang",
         lang,
-        "--beam",
-        str(beam),
         "--json",
     ]
-    if mode != "default":
+    if mode != "import":
+        cmd.extend(["--beam", str(beam)])
+    if mode in ("metal", "cpu"):
         cmd.append("--fast")
     reference = words(" ".join(r["text"] for r in refs))
     times, errors, jobs = [], [], []
@@ -100,10 +104,16 @@ def run(lang, mode, refs, repeats, beam=4):
         p = subprocess.run(cmd, check=True, capture_output=True, env=env)
         times.append(round(time.perf_counter() - start, 3))
         data = json.loads(p.stdout)
-        assert (
-            abs(data["audio_seconds"] - sum(r["samples"] for r in refs) / 16000) < 0.001
-        )
-        ops = Levenshtein.editops(reference, words(data["text"]))
+        samples = sum(r["samples"] for r in refs)
+        if mode == "import":
+            rec = data["recordings"][0]
+            assert rec["samples"] == samples
+            assert (config / "audio" / (rec["id"] + ".m4a")).stat().st_size > 0
+            text = " ".join(line["text"] for line in data["transcript"])
+        else:
+            assert abs(data["audio_seconds"] - samples / 16000) < 0.001
+            text = data["text"]
+        ops = Levenshtein.editops(reference, words(text))
         errors.append(len(ops))
         counts = Counter(op.tag for op in ops)
         suffix = "" if beam == 4 else f"-beam{beam}"
@@ -115,7 +125,7 @@ def run(lang, mode, refs, repeats, beam=4):
         "lang": lang,
         "mode": mode,
         "beam": beam,
-        "seconds": data["audio_seconds"],
+        "seconds": samples / 16000,
         "times": times,
         "median": statistics.median(times),
         "reference_words": len(reference),
@@ -128,13 +138,18 @@ def run(lang, mode, refs, repeats, beam=4):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--beams", action="store_true", help="Compare fast Metal beam widths 1 to 4")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--imports", action="store_true", help="Time macOS imports through note and audio storage")
+    group.add_argument("--beams", action="store_true", help="Compare fast Metal beam widths 1 to 4")
     args = parser.parse_args()
     ROOT.mkdir(parents=True, exist_ok=True)
     sets = {locale[:2]: prepare(locale) for locale in ["nl_nl", "en_us"]}
     results = []
     modes = ["metal"] if args.beams else ["metal", "cpu", "default"]
     report = ROOT / ("beams.json" if args.beams else "results.json")
+    if args.imports:
+        modes = ["import"]
+        report = ROOT / "imports.json"
     for mode in modes:
         for lang, refs in sets.items():
             for beam in (range(1, 5) if args.beams else [4]):

@@ -960,16 +960,23 @@ priv struct Outcome {
     pub error: str = ""
 }
 
+// A fresh file needs one full window. A live handoff also needs room for
+// the open sentence, otherwise simply drain the existing decoder.
+priv fn can_batch(growing: bool, languages: u64, done: u64, size: u64) -> bool {
+    let minimum = if done == 0 { tinyasr.BATCH_WINDOW } else { 2 * tinyasr.BATCH_WINDOW }
+    !growing && languages == 1 && size >= done && size - done >= minimum
+}
+
 /// Transcribes a recording from its files, following along while they still grow. It only succeeds with
 /// every sample of both sides read.
-priv fn transcribe_recording(home: str, rec: Recording) -> Outcome needs { std.sys.Env, std.sys.Fs, macui.AppKit, RecorSys, tinyasr.Blas } {
+priv fn transcribe_recording(home: str, rec: Recording) -> Outcome needs { std.sys.Env, std.sys.Fs, macui.AppKit, RecorSys, std.tasks.Tasks, tinyasr.Blas } {
     follow_recording(home, rec) catch {
         tinyasr.ModelError { msg } => Outcome { error: msg }
         CannotRead { why } => Outcome { error: "Can't read $why. The audio is kept." }
     }
 }
 
-priv fn follow_recording(home: str, rec: Recording) -> Outcome needs { std.sys.Env, std.sys.Fs, macui.AppKit, RecorSys, tinyasr.Blas } fails { tinyasr.ModelError, CannotRead } {
+priv fn follow_recording(home: str, rec: Recording) -> Outcome needs { std.sys.Env, std.sys.Fs, macui.AppKit, RecorSys, std.tasks.Tasks, tinyasr.Blas } fails { tinyasr.ModelError, CannotRead } {
     let id = rec.id
     let s = load_settings()
     defer { if s.gpu_acceleration { tinyasr.Blas.release_cache() } }
@@ -985,6 +992,8 @@ priv fn follow_recording(home: str, rec: Recording) -> Outcome needs { std.sys.E
     let rec_model: Option<tinyasr.Recognizer> = Option.None
     let ts: Vec<tinyasr.Transcriber> = []
     let done: [u64; 2] = [0, 0]
+    let batching: [bool; 2] = [false, false]
+    let batches: Vec<tinyasr.Batch> = [tinyasr.Batch {}, tinyasr.Batch {}]
     let lines: Vec<TranscriptLine> = []
     let heard: [u64; 2] = [0, 0]
     let partial_at: u64 = 0
@@ -1053,15 +1062,36 @@ priv fn follow_recording(home: str, rec: Recording) -> Outcome needs { std.sys.E
         }
         let got = false
         for ch in 0u64..2 {
-            let pcm = read_channel(home, id, ch, done[ch], 80000)?
-            if pcm.is_empty() { continue }
+            let start_batch = !batching[ch] && can_batch(growing, r.tongues.len(), done[ch], size[ch])
+            let handoff = start_batch && done[ch] > 0
+            let limit = if handoff { tinyasr.BATCH_WINDOW } else { 80000u64 }
+            let pcm = read_channel(home, id, ch, done[ch], limit)?
+            if pcm.is_empty() {
+                if done[ch] < size[ch] { fail CannotRead { why: channel_path(home, id, ch) } }
+                continue
+            }
             got = true
-            done[ch] += pcm.len()
-            ts[ch].push(pcm.view_of())
+            let speaker = if rec.source.is_empty() { speaker_name(ch) } else { "" }
             let news = false
-            while ts[ch].next(r, vad) is .Some(seg) {
-                lines.push(TranscriptLine { speaker: if rec.source.is_empty() { speaker_name(ch) } else { "" }, text: seg.text.clone(), start_sec: seg.start, end_sec: seg.end, language: seg.language.clone() })
-                news = true
+            let cut = if handoff { tinyasr.handoff_samples(pcm.view_of()) } else { 0u64 }
+            if start_batch {
+                batching[ch] = true
+                batches[ch].offset = done[ch] + cut
+            }
+            if !batching[ch] || handoff {
+                ts[ch].push(pcm.view_of()[0..if handoff { cut } else { pcm.len() }])
+                if handoff { ts[ch].finish() }
+                while ts[ch].next(r, vad) is .Some(seg) {
+                    lines.push(TranscriptLine { speaker: speaker.clone(), text: seg.text.clone(), start_sec: seg.start, end_sec: seg.end, language: seg.language.clone() })
+                    news = true
+                }
+            }
+            done[ch] += pcm.len()
+            if batching[ch] {
+                let eof = done[ch] == size[ch]
+                for seg in batches[ch].decode(r, vad, s.beam_width.to_u64(), pcm.view_of()[cut..pcm.len()], eof) {
+                    lines.push(TranscriptLine { speaker: speaker.clone(), text: seg.text.clone(), start_sec: seg.start, end_sec: seg.end, language: seg.language.clone() })
+                }
             }
             if news && growing { show_lines(id, lines.view_of(), ch) }
         }
@@ -1085,6 +1115,10 @@ priv fn follow_recording(home: str, rec: Recording) -> Outcome needs { std.sys.E
             if !got { nap(150) }
         } else if !got {
             for ch in 0u64..2 {
+                if batching[ch] {
+                    if batches[ch].offset != size[ch] { fail CannotRead { why: channel_path(home, id, ch) } }
+                    continue
+                }
                 ts[ch].finish()
                 while ts[ch].next(r, vad) is .Some(seg) {
                     lines.push(TranscriptLine { speaker: if rec.source.is_empty() { speaker_name(ch) } else { "" }, text: seg.text.clone(), start_sec: seg.start, end_sec: seg.end, language: seg.language.clone() })
@@ -1102,7 +1136,7 @@ priv fn follow_recording(home: str, rec: Recording) -> Outcome needs { std.sys.E
 
 /// Transcribes a recording, puts it in its note and removes the audio, in that order. Returns how it went,
 /// in a word or two; `last_error` and the recording's own record have the reason.
-pub fn finish_recording(id: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, macui.AppKit, RecorSys, tinyasr.Blas } {
+pub fn finish_recording(id: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, macui.AppKit, RecorSys, std.tasks.Tasks, tinyasr.Blas } {
     let home = recor_home()
     let .Some(rec) = load_recording(home, id) else { return "" }
     if read_note(home, rec.note_id) is .Found(n) {
@@ -1254,7 +1288,7 @@ pub fn drop_job(id: str) needs { macui.AppKit } {
     }
 }
 
-pub fn run_job(id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, macui.AppKit, RecorSys, tinyasr.Blas } {
+pub fn run_job(id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, macui.AppKit, RecorSys, std.tasks.Tasks, tinyasr.Blas } {
     let word = finish_recording(id)
     drop_job(id)
     macui.on_main(RecorSys.ui_refresh_cb().raw(), 0)
@@ -1264,7 +1298,7 @@ pub fn run_job(id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.
 @c_fn("rc_transcribe")
 pub fn rc_transcribe(b: u64) {
     provide { std.sys.Host } {
-        provide { macui.AppKit, RecorSys, tinyasr.Blas } { run_job(macui.text_of(macui.captured(b))) }
+        provide { macui.AppKit, RecorSys, std.tasks.PoolTasks, tinyasr.Blas } { run_job(macui.text_of(macui.captured(b))) }
     }
 }
 
@@ -1272,7 +1306,7 @@ pub fn rc_transcribe(b: u64) {
 @c_fn("rc_recover")
 pub fn rc_recover(b: u64) {
     provide { std.sys.Host } {
-        provide { macui.AppKit, RecorSys, tinyasr.Blas } {
+        provide { macui.AppKit, RecorSys, std.tasks.PoolTasks, tinyasr.Blas } {
             clear_cut_off_imports(recor_home())
             for r in list_recordings(recor_home()) {
                 let mine = false
@@ -1295,4 +1329,15 @@ pub fn install_audio_classes() needs { macui.AppKit, RecorSys } {
         macui.method(sink, c"stream:didStopWithError:", c"v@:@@", RecorSys.sc_stopped_cb().raw())
         macui.AppKit.register_class(sink)
     }
+}
+
+test "parallel decoding waits for a complete single-language channel and enough unread audio" {
+    let win = tinyasr.BATCH_WINDOW
+    assert(!can_batch(true, 1, 0, win * 10))
+    assert(!can_batch(false, 2, 0, win * 10))
+    assert(!can_batch(false, 1, 0, win - 1))
+    assert(can_batch(false, 1, 0, win))
+    assert(!can_batch(false, 1, win, win * 3 - 1))
+    assert(can_batch(false, 1, win, win * 3))
+    assert(!can_batch(false, 1, win, win - 1))
 }

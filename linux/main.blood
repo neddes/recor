@@ -227,7 +227,7 @@ pub fn transcribe_file(req: CliReq, path: str, s: Settings) -> (u8, str) needs {
     let rec = load_recognizer(home, langs.view_of()) catch { tinyasr.ModelError { msg } => return err_out(msg, req.json_out) }
     if !s.vocabulary.is_empty() { rec.set_vocabulary(s.vocabulary.view_of()) }
     let t2 = std.perf.now_ns()
-    let (segs, audio_s) = tinyasr.transcribe_wav(rec, vad, path, 0, req.beam.to_u64(), req.fast) catch { tinyasr.ModelError { msg } => return err_out(msg, req.json_out) }
+    let (segs, audio_s) = tinyasr.transcribe_wav(rec, vad, path, 0, req.beam.to_u64(), req.fast || req.cmd == "import") catch { tinyasr.ModelError { msg } => return err_out(msg, req.json_out) }
     let t3 = std.perf.now_ns()
     let load_ms = (t2 - t0).to_f64() / 1000000.0
     let dec_ms = (t3 - t2).to_f64() / 1000000.0

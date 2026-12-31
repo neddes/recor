@@ -628,34 +628,63 @@ priv fn decode_piece(p: Piece, r: Recognizer, vad: Vad, beam: u64) -> Vec<Segmen
     out
 }
 
-/// Bound buffered audio independently of file length. Workers share read-only
-/// models and own their VAD and decoder state. par_map returns file order.
+/// Buffer at most eight pieces per channel. Offsets count original samples,
+/// including silence and any prefix already processed by the live transcriber.
+pub struct Batch {
+    buf: Vec<f32> = []
+    pieces: Vec<Piece> = []
+    pub offset: u64 = 0
+}
+
+pub const BATCH_WINDOW: u64 = CAP * FR
+
+/// Extend the live decoder up to a quiet boundary before transferring the rest.
+pub fn handoff_samples(pcm: [f32]) -> u64 {
+    if pcm.len() < BATCH_WINDOW { pcm.len() } else { quiet_cut(pcm) }
+}
+
+priv fn Batch.split(mut b: Batch, cut: u64) {
+    b.pieces.push(Piece { pcm: b.buf.slice(0, cut), offset: b.offset })
+    b.offset += cut
+    b.buf = b.buf.slice(cut, b.buf.len())
+}
+
+/// Call with short blocks and set eof on the final block. Workers have their
+/// own VAD and decoder state. par_map returns segments in source order.
+pub fn Batch.decode(mut b: Batch, r: Recognizer, vad: Vad, beam: u64, pcm: [f32], eof: bool) -> Vec<SegmentResult> needs { std.tasks.Tasks, Blas } {
+    let out: Vec<SegmentResult> = []
+    for v in pcm { b.buf.push(v) }
+    loop {
+        if b.buf.len() >= BATCH_WINDOW {
+            let cut = quiet_cut(b.buf.view_of())
+            b.split(cut)
+        } else if eof && !b.buf.is_empty() {
+            let tail = b.buf.len()
+            b.split(tail)
+        } else if !eof || b.pieces.is_empty() {
+            break
+        }
+        if b.pieces.len() == 8 || (eof && b.buf.is_empty()) {
+            let groups = std.tasks.par_map(b.pieces.view_of()) { p => decode_piece(p, r, vad, beam) }
+            for group in groups { for s in group { out.push(s.clone()) } }
+            b.pieces = []
+        }
+    }
+    out
+}
+
 priv fn batch_wav(r: Recognizer, vad: Vad, path: str, beam: u64) -> (Vec<SegmentResult>, f64) needs { std.sys.Fs, std.tasks.Tasks, Blas } fails { ModelError } {
     let wav = WavReader.open(path)?
     defer { WavReader.close(move wav) }
-    let buf: Vec<f32> = []
-    let pieces: Vec<Piece> = []
+    let batch = Batch {}
     let out: Vec<SegmentResult> = []
-    let offset = 0u64
     loop {
         let pcm = wav.next()?
         let eof = pcm.is_empty()
-        for v in pcm { buf.push(v) }
-        if !eof && buf.len() < CAP * FR { continue }
-        if !buf.is_empty() {
-            let cut = if eof { buf.len() } else { quiet_cut(buf.view_of()) }
-            pieces.push(Piece { pcm: buf.slice(0, cut), offset })
-            offset += cut
-            buf = buf.slice(cut, buf.len())
-        }
-        if pieces.len() == 8 || eof {
-            let groups = std.tasks.par_map(pieces.view_of()) { p => decode_piece(p, r, vad, beam) }
-            for group in groups { for s in group { out.push(s.clone()) } }
-            pieces = []
-        }
+        for seg in batch.decode(r, vad, beam, pcm.view_of(), eof) { out.push(seg.clone()) }
         if eof { break }
     }
-    (out, offset.to_f64() / SAMPLE_RATE.to_f64())
+    (out, batch.offset.to_f64() / SAMPLE_RATE.to_f64())
 }
 
 test "batch cut centers a quiet gap and leaves an exact remainder" {
@@ -664,4 +693,21 @@ test "batch cut centers a quiet gap and leaves an exact remainder" {
     assert(quiet_cut(x.view_of()) == 420 * FR)
     for i in 0u64..x.len() { x[i] = 0.0f32 }
     assert(quiet_cut(x.view_of()) == 350 * FR)
+}
+
+test "batch pieces start after the live prefix and retain the exact final sample" {
+    let live = 25 * SAMPLE_RATE
+    let x = Vec.filled<f32>(BATCH_WINDOW, 0.1f32)
+    let cut = handoff_samples(x.view_of())
+    assert(cut == 350 * FR)
+    assert(handoff_samples(x.view_of()[0..123]) == 123)
+    let b = Batch { offset: live + cut }
+    b.buf = x.slice(cut, x.len())
+    b.buf.push(0.75f32)
+    b.split(123)
+    let rest = b.buf.len()
+    b.split(rest)
+    assert(b.pieces[0].offset == live + cut && b.pieces[1].offset == live + cut + 123)
+    assert(b.pieces[1].pcm[rest - 1] == 0.75f32)
+    assert(b.buf.is_empty() && b.offset == live + BATCH_WINDOW + 1)
 }

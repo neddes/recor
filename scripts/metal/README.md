@@ -76,3 +76,16 @@ The TDT decoder shares states for identical token sequences. It keeps frame alig
 All 24 optimized runs matched the original text at the same beam width. Beam 4 matched the original word times in both languages. In one Dutch beam 2 run, three words had timing differences of up to 200 ms. In one English beam 3 run, nine words differed by up to 40 ms. Equal WER across two settings does not imply identical text.
 
 For comparison, the original fast Metal beam 4 medians were 10.427 s for Dutch and 3.195 s for English. The Dutch Metal decoder prototype took 13.122 s (median of three). A single optimized CPU-only beam 4 run took 7.660 s for Dutch and 6.933 s for English. No live recording or app startup is included.
+
+## Automatic imports and meeting completion on M1
+
+Run `uv run scripts/bench-fleurs.py --imports` after building the CLI. This uses a temporary Recor home and existing models, disables AI enhancement and checks the saved sample count and audio file. The report goes to `build/fleurs/imports.json`.
+
+Each import below used the same 50-sentence FLEURS file as the beam sweep, a fixed language, Metal and beam 4. Wall times include copying the input, transcription, saving the note and compressing the audio. The comparison uses the median of three CLI imports per version with no app connected to the temporary home.
+
+| Language | Sequential | Automatic | WER before | WER after |
+| --- | ---: | ---: | ---: | ---: |
+| Dutch | 11.703 s | 5.746 s | 13.16% | 13.60% |
+| English | 14.972 s | 3.928 s | 10.75% | 10.47% |
+
+A separate simulation used 180 seconds of microphone audio and the first 90 seconds of the same speech on the system channel. After 25 seconds per channel went through the live decoder, the test marked both files complete. The remaining transcription took 4.93 s sequentially and 2.91 s with batching in Dutch, and 6.63 s and 2.90 s in English. Starting with both files complete to simulate recovery took 6.11 s and 3.01 s in Dutch, and 8.19 s and 2.09 s in English. These are single runs of the transcription loop, excluding note storage and enhancement. Both speaker labels and the original channel timelines were checked. This simulation measures a large backlog. A meeting already caught up at stop continues with the existing live decoder.

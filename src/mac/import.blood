@@ -147,7 +147,7 @@ pub fn import_files(paths: [str]) needs { macui.AppKit, RecorSys } {
 @c_fn("rc_import")
 pub fn rc_import(b: u64) {
     provide { std.sys.Host } {
-        provide { macui.AppKit, RecorSys, tinyasr.Blas } {
+        provide { macui.AppKit, RecorSys, std.tasks.PoolTasks, tinyasr.Blas } {
             let files = macui.captured(b)
             let made: Vec<Imported> = []
             let problems: Vec<str> = []
