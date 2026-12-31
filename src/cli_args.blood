@@ -147,7 +147,7 @@ pub fn command_help(cmd: str, sub: str) -> str {
         return "usage: recor import <audio file> [--title \"<title>\"] [--lang auto|en|nl|…] [--no-wait] [--json]\n\nTranscribe an audio or video file into a new note.\nOn Linux it also takes --beam 1-8; on the Mac the app transcribes it with your Decoding setting.\n"
     }
     if cmd == "transcribe" {
-        return "usage: recor transcribe <audio file> [--lang auto|en|nl|…] [--beam 1-8] [--fast] [--json]\n\nTranscribe an audio or video file and print only the text.\n--fast processes single-language files in parallel. Use --lang en to select English. Word choices and timestamps can change.\n"
+        return "usage: recor transcribe <audio file> [--lang auto|en|nl|…] [--beam 1-8] [--fast] [--json]\n\nTranscribe an audio or video file and print only the text.\n--fast processes files in parallel. Use --lang auto for language detection or --lang en to select English. Word choices and timestamps can change.\n"
     }
     if cmd == "status" {
         return "usage: recor status [--json]\n\nShow what Recor is doing, active sources and detected calls.\n"

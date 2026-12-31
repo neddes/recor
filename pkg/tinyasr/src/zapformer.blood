@@ -151,8 +151,8 @@ priv fn ZapEmbed.gpu(emb: ZapEmbed, feats: [f32], t: u64) -> Option<Vec<f32>> ne
     .Some(y)
 }
 
-priv fn ZapEmbed.forward(emb: ZapEmbed, feats: [f32], t: u64) -> (Vec<f32>, u64) needs { Blas } {
-    if emb.gpu(feats, t) is .Some(zb) {
+priv fn ZapEmbed.forward(emb: ZapEmbed, feats: [f32], t: u64, gpu: bool) -> (Vec<f32>, u64) needs { Blas } {
+    if gpu && emb.gpu(feats, t) is .Some(zb) {
         let frames = (t - 5) / 2 - 1
         let result = emb.out.apply(zb.view_of(), frames)
         for i in 0u64..result.len() { result[i] *= 0.15f32 }
@@ -485,7 +485,7 @@ priv struct ZapStack {
 }
 
 priv fn ZapStack.forward(
-    zs: ZapStack, mut x_full: [f32], t_pad: u64, d0: u64, chunk_size: u64, left_chunks: u64,
+    zs: ZapStack, mut x_full: [f32], t_pad: u64, d0: u64, chunk_size: u64, left_chunks: u64, gpu: bool,
 ) needs { Blas } {
     let t = t_pad / zs.ds
     let dim = zs.dim
@@ -499,7 +499,7 @@ priv fn ZapStack.forward(
         src[i] *= isc
     }
     let basis = angular_freq_basis(t)
-    let done = chunk_size == 0 && t <= 1200 && !zs.packed.is_empty() &&
+    let done = gpu && chunk_size == 0 && t <= 1200 && !zs.packed.is_empty() &&
         Blas.zap(zs.packed.view_of(), zs.packed.len(), basis.view_of(), t, dim, src.view_of(), mut bypass.items.slice_mut(0, bypass.len())) == 1
     let start = if done { zs.layers.len() } else { 0u64 }
     for l in start..zs.layers.len() {
@@ -574,8 +574,14 @@ pub fn ZapEncoder.load(w: Tensors, gpu: bool) -> ZapEncoder fails { ModelError }
 pub fn ZapEncoder.encode(
     ze: ZapEncoder, feats: [f32], t: u64, lang_vec: [f32], chunk_size: u64, left_frames: u64,
 ) -> (Vec<f32>, u64) needs { Blas } {
+    ze.encode_on(feats, t, lang_vec, chunk_size, left_frames, true)
+}
+
+pub fn ZapEncoder.encode_on(
+    ze: ZapEncoder, feats: [f32], t: u64, lang_vec: [f32], chunk_size: u64, left_frames: u64, gpu: bool,
+) -> (Vec<f32>, u64) needs { Blas } {
     if t < 7 || feats.len() < t * 80 || lang_vec.len() != ze.d0 { return ([], 0) }
-    let (e, tc) = ze.embed.forward(feats, t)
+    let (e, tc) = ze.embed.forward(feats, t, gpu)
     if tc == 0 { return ([], 0) }
     let d0 = ze.d0
     for i in 0u64..tc {
@@ -591,7 +597,7 @@ pub fn ZapEncoder.encode(
     }
     let left_chunks = if chunk_size > 0 { left_frames / chunk_size } else { 0u64 }
     for st in ze.stacks {
-        st.forward(mut e.items.slice_mut(0, e.len()), t_pad, d0, chunk_size, left_chunks)
+        st.forward(mut e.items.slice_mut(0, e.len()), t_pad, d0, chunk_size, left_chunks, gpu)
     }
     let t_out = (tc + ze.out_ds - 1) / ze.out_ds
     let need_len = t_out * ze.enc_dim

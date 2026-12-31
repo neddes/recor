@@ -22,7 +22,7 @@ recor config set language nl
 recor ask "What was decided?" --note NOTE_ID
 ```
 
-Transcribe returns text without saving a note. Import saves a transcript and leaves the source in place. Imports and stopped recordings use parallel decoding when only one language is active. Multiple active languages keep sequential decoding for language switching. The archive is local to `~/.config/recor`. Set `RECOR_HOME` to an alternate home for isolated tests. Auto mode prefers English and Dutch unless auto_languages is set. Ask and enhance use the existing provider settings. With a configured API key they can send note content to the selected provider. Transcription itself stays local.
+Transcribe returns text without saving a note. Import saves a transcript and leaves the source in place. Imports and stopped recordings use parallel decoding. When multiple languages are active, Recor checks speech between pauses and compares uncertain readings across models. The archive is local to `~/.config/recor`. Set `RECOR_HOME` to an alternate home for isolated tests. Auto mode prefers English and Dutch unless auto_languages is set. Ask and enhance use the existing provider settings. With a configured API key they can send note content to the selected provider. Transcription itself stays local.
 
 ## Recording
 

@@ -964,7 +964,7 @@ priv struct Outcome {
 // the open sentence, otherwise simply drain the existing decoder.
 priv fn can_batch(growing: bool, languages: u64, done: u64, size: u64) -> bool {
     let minimum = if done == 0 { tinyasr.BATCH_WINDOW } else { 2 * tinyasr.BATCH_WINDOW }
-    !growing && languages == 1 && size >= done && size - done >= minimum
+    !growing && languages > 0 && size >= done && size - done >= minimum
 }
 
 /// Transcribes a recording from its files, following along while they still grow. It only succeeds with
@@ -1088,6 +1088,7 @@ priv fn follow_recording(home: str, rec: Recording) -> Outcome needs { std.sys.E
             }
             done[ch] += pcm.len()
             if batching[ch] {
+                if start_batch { batches[ch].previous = ts[ch].current_language() }
                 let eof = done[ch] == size[ch]
                 for seg in batches[ch].decode(r, vad, s.beam_width.to_u64(), pcm.view_of()[cut..pcm.len()], eof) {
                     lines.push(TranscriptLine { speaker: speaker.clone(), text: seg.text.clone(), start_sec: seg.start, end_sec: seg.end, language: seg.language.clone() })
@@ -1331,10 +1332,11 @@ pub fn install_audio_classes() needs { macui.AppKit, RecorSys } {
     }
 }
 
-test "parallel decoding waits for a complete single-language channel and enough unread audio" {
+test "parallel decoding waits for a complete channel and enough unread audio" {
     let win = tinyasr.BATCH_WINDOW
     assert(!can_batch(true, 1, 0, win * 10))
-    assert(!can_batch(false, 2, 0, win * 10))
+    assert(can_batch(false, 2, 0, win * 10))
+    assert(!can_batch(false, 0, 0, win * 10))
     assert(!can_batch(false, 1, 0, win - 1))
     assert(can_batch(false, 1, 0, win))
     assert(!can_batch(false, 1, win, win * 3 - 1))

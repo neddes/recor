@@ -384,7 +384,7 @@ priv fn empty_layer_state() -> ZipLayerState {
 }
 
 priv fn run_zip_layers(
-    packed: [f32], layers: [ZipLayer], mut x: Vec<f32>, t: u64,
+    gpu: bool, packed: [f32], layers: [ZipLayer], mut x: Vec<f32>, t: u64,
     mut states: [ZipLayerState], use_cache: bool, left: u64, masked: [bool], pos_dim: u64,
 ) needs { Blas } {
     let np = left + 2 * t - 1
@@ -393,7 +393,7 @@ priv fn run_zip_layers(
     for i in 0u64..np {
         rel_pe(i.to_f32() - center, pos_dim, mut pe.items.slice_mut(i * pos_dim, (i + 1) * pos_dim))
     }
-    if !use_cache && left == 0 && !packed.is_empty() && t > 0 && t <= 1200 && x.len() == t * layers[0].conv1.dim {
+    if gpu && !use_cache && left == 0 && !packed.is_empty() && t > 0 && t <= 1200 && x.len() == t * layers[0].conv1.dim {
         if Blas.stack(packed, packed.len(), pe.view_of(), pos_dim, t, x.len() / t, mut x.items.slice_mut(0, x.len())) == 1 { return }
     }
     for li in 0u64..layers.len() {
@@ -407,7 +407,7 @@ priv fn run_zip_layers(
 }
 
 priv fn ZipStack.forward(
-    st: ZipStack, mut x: Vec<f32>, t: u64,
+    st: ZipStack, mut x: Vec<f32>, t: u64, gpu: bool,
     mut states: [ZipLayerState], use_cache: bool, left_full: u64, masked_full: [bool], pos_dim: u64,
 ) needs { Blas } {
     let d = st.dim
@@ -419,13 +419,13 @@ priv fn ZipStack.forward(
     }
     if st.ds == 1 {
         for _ in 0u64..t { masked.push(false) }
-        run_zip_layers(st.packed.view_of(), st.layers.view_of(), mut x, t, mut states, use_cache, left, masked.view_of(), pos_dim)
+        run_zip_layers(gpu, st.packed.view_of(), st.layers.view_of(), mut x, t, mut states, use_cache, left, masked.view_of(), pos_dim)
         return
     }
     let orig = x.clone()
     let (y, dt) = downsample_rows(x.view_of(), t, d, st.down.view_of())
     for _ in 0u64..dt { masked.push(false) }
-    run_zip_layers(st.packed.view_of(), st.layers.view_of(), mut y, dt, mut states, use_cache, left, masked.view_of(), pos_dim)
+    run_zip_layers(gpu, st.packed.view_of(), st.layers.view_of(), mut y, dt, mut states, use_cache, left, masked.view_of(), pos_dim)
     let up = Vec.filled<f32>(t * d, 0.0f32)
     for i in 0u64..t {
         let src = (i / st.ds) * d
@@ -656,7 +656,7 @@ priv fn load_zip_conv(w: Tensors, pn: str, dim: u64, kernel: u64, half: u64) -> 
 }
 
 priv fn ZipEncoder.encode_stacks(
-    enc: ZipEncoder, move x: Vec<f32>, t: u64,
+    enc: ZipEncoder, move x: Vec<f32>, t: u64, gpu: bool,
     mut states: Vec<Vec<ZipLayerState>>, use_cache: bool, left: u64, masked: [bool],
 ) -> (Vec<f32>, u64) needs { Blas } {
     let outs: Vec<Vec<f32>> = []
@@ -675,10 +675,10 @@ priv fn ZipEncoder.encode_stacks(
         }
         if use_cache {
             let nl = states[s].len()
-            st.forward(mut cur, t, mut states[s].items.slice_mut(0, nl), true, left, masked, enc.pos_dim)
+            st.forward(mut cur, t, gpu, mut states[s].items.slice_mut(0, nl), true, left, masked, enc.pos_dim)
         } else {
             let empty_st: Vec<ZipLayerState> = []
-            st.forward(mut cur, t, mut empty_st.items.slice_mut(0, 0), false, 0, masked, enc.pos_dim)
+            st.forward(mut cur, t, gpu, mut empty_st.items.slice_mut(0, 0), false, 0, masked, enc.pos_dim)
         }
         outs.push(cur.clone())
     }
@@ -727,8 +727,12 @@ priv fn ZipEmbed.gpu(emb: ZipEmbed, feats: [f32], t: u64) -> Option<Vec<f32>> ne
 }
 
 pub fn ZipEncoder.encode_full(enc: ZipEncoder, feats: [f32], t: u64, lang_vec: [f32]) -> (Vec<f32>, u64) needs { Blas } {
+    enc.encode_full_on(feats, t, lang_vec, true)
+}
+
+pub fn ZipEncoder.encode_full_on(enc: ZipEncoder, feats: [f32], t: u64, lang_vec: [f32], gpu: bool) -> (Vec<f32>, u64) needs { Blas } {
     if t < 7 { return ([], 0) }
-    let (cn, tc) = if enc.embed.gpu(feats, t) is .Some(y) {
+    let (cn, tc) = if gpu && enc.embed.gpu(feats, t) is .Some(y) {
         (y, (t - 5) / 2 - 1)
     } else {
         let (rows, frames) = enc.embed.convs(feats, t, 3)
@@ -742,7 +746,7 @@ pub fn ZipEncoder.encode_full(enc: ZipEncoder, feats: [f32], t: u64, lang_vec: [
     }
     let dummy: Vec<Vec<ZipLayerState>> = []
     let empty_mask: [bool; 0] = []
-    enc.encode_stacks(move e, tc, mut dummy, false, 0, empty_mask)
+    enc.encode_stacks(move e, tc, gpu, mut dummy, false, 0, empty_mask)
 }
 
 pub fn ZipEncoder.init_stream_states(enc: ZipEncoder, left_full: u64) -> Vec<Vec<ZipLayerState>> {
@@ -789,5 +793,5 @@ pub fn ZipEncoder.encode_chunk(
     let masked = Vec.with_capacity<bool>(left)
     for j in 0u64..left { masked.push(j + processed < left) }
     processed += t
-    enc.encode_stacks(move e, t, mut states, true, left, masked.view_of())
+    enc.encode_stacks(move e, t, false, mut states, true, left, masked.view_of())
 }

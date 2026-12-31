@@ -203,6 +203,7 @@ priv struct EouHead {
 }
 
 pub struct Model {
+    pub gpu: bool
     zip: Option<ZipEncoder>
     zap: Option<ZapEncoder>
     lang_vec: Vec<Vec<f32>>
@@ -454,7 +455,7 @@ pub fn Model.with_gpu(move bytes: Vec<u8>, gpu: bool) -> Model fails { ModelErro
     }
 
     Model {
-        zip, zap, lang_vec, lang_dec, dec_emb, dec_conv, dec_conv2, dec_dim, context,
+        gpu, zip, zap, lang_vec, lang_dec, dec_emb, dec_conv, dec_conv2, dec_dim, context,
         joiner: Joiner { enc: j_enc, dec: j_dec, out: j_out },
         lstm, dur, head, left_context, chunk, pieces: w.pieces, langs,
         vad_on, vad_off, enc_dim, d0,
@@ -971,21 +972,29 @@ priv fn Model.beam_tdt(m: Model, dur: Linear, enc: [f32], t: u64, lang: u64, bea
 }
 
 pub fn Model.encode_full(m: Model, feats: [f32], t: u64, lang: u64) -> (Vec<f32>, u64) needs { Blas } {
+    m.encode_features(feats, t, lang, m.gpu)
+}
+
+priv fn Model.encode_features(m: Model, feats: [f32], t: u64, lang: u64, gpu: bool) -> (Vec<f32>, u64) needs { Blas } {
     if m.zap is .Some(z) {
-        return z.encode(feats, t, m.lang_vec[lang].view_of(), 0, 0)
+        return z.encode_on(feats, t, m.lang_vec[lang].view_of(), 0, 0, gpu)
     }
     if m.zip is .Some(z) {
-        return z.encode_full(feats, t, m.lang_vec[lang].view_of())
+        return z.encode_full_on(feats, t, m.lang_vec[lang].view_of(), gpu)
     }
     ([], 0)
 }
 
 pub fn Model.encode_audio(m: Model, audio: [f32], lang: u64) -> (Vec<f32>, u64) needs { Blas } {
+    m.encode_audio_on(audio, lang, m.gpu)
+}
+
+pub fn Model.encode_audio_on(m: Model, audio: [f32], lang: u64, gpu: bool) -> (Vec<f32>, u64) needs { Blas } {
     let t = fbank_num_frames(audio.len())
     if t < 16 { return ([], 0) }
     let fb = Fbank.new()
     let feats = fb.frames(audio, 0, t)
-    m.encode_full(feats.view_of(), t, lang)
+    m.encode_features(feats.view_of(), t, lang, gpu)
 }
 
 pub fn Model.search_biased(m: Model, enc: [f32], te: u64, lang: u64, beam: u64, bias: BiasTrie) -> Vec<Token> needs { Blas } {

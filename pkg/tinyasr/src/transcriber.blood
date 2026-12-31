@@ -22,6 +22,7 @@ priv const WORD_LEAD: f32 = 0.28f32     // `Word.start` is this much before its 
 
 pub struct Transcriber {
     skip_turn_probe: bool = false
+    timeline: Vec<SpeechSpan> = []
     cur: u64                            // the last sentence's language: an index into Recognizer.tongues
     beam: u64
     audio: Vec<f32>
@@ -240,9 +241,20 @@ priv fn without_trailing_mark(w: str, own: str) -> str {
 
 /// Decodes a piece in one language. Also returns how sure the model is of its words.
 priv fn Transcriber.read_in(t: Transcriber, r: Recognizer, tongue: u64, x: [f32], map: [u64]) -> (Vec<Word>, f32) needs { Blas } {
+    let gpu = r.packs[r.tongues[tongue].pack].gpu
+    let (ws, sure) = t.read_once(r, tongue, x, map, gpu)
+    // An empty or unreliable GPU reading must not force a language switch.
+    // Retry just this span on the CPU without changing other workers.
+    if gpu && t.skip_turn_probe && r.tongues.len() > 1 && (ws.is_empty() || !(sure > -0.55f32)) {
+        return t.read_once(r, tongue, x, map, false)
+    }
+    (ws, sure)
+}
+
+priv fn Transcriber.read_once(t: Transcriber, r: Recognizer, tongue: u64, x: [f32], map: [u64], gpu: bool) -> (Vec<Word>, f32) needs { Blas } {
     let g = r.tongues[tongue]
     let m = r.packs[g.pack]
-    let (enc, te) = m.encode_audio(x, g.lang)
+    let (enc, te) = m.encode_audio_on(x, g.lang, gpu)
     let toks = m.search_biased(enc.view_of(), te, g.lang, t.beam, g.bias)
     let ws = t.words_of(m, toks.view_of(), map)
     // The TDT models lose nothing this way. Beam search on the others sometimes prefers to write nothing for a stretch it did hear.
@@ -259,11 +271,16 @@ priv fn Transcriber.read_in(t: Transcriber, r: Recognizer, tongue: u64, x: [f32]
 /// Decodes frames [a, b) in the language they are spoken in, and makes that the current one.
 priv fn Transcriber.read(mut t: Transcriber, r: Recognizer, a: u64, b: u64) -> Vec<Word> needs { Blas } {
     let (x, map) = t.squeeze(a, b, true)
-    let odds = r.language_odds(x.view_of())
+    // Batch workers receive per-pause language evidence in source order.
+    // Use the longest overlap, never a guess from an unrelated part of the piece.
+    let span = matching_span(t.timeline.view_of(), std.num.max(a, t.open0), b)
+    let odds = if span is .Some(i) { t.timeline[i].odds.clone() } else { r.language_odds(x.view_of()) }
     if odds.is_empty() { return t.read_in(r, t.cur, x.view_of(), map.view_of()).0 }
 
-    let dom = t.dominant()
     let likely = largest(odds.view_of())
+    // Parallel pieces have local evidence instead of a full history. Uncertain
+    // spans must compare all readings even if the first decoder sounds sure.
+    let dom: Option<u64> = if t.skip_turn_probe { .None } else { t.dominant() }
 
     // Once one language clearly dominates (>= 70% of speech after warm-up), decode only that
     // language unless cheap TinyLID odds strongly signal a switch (or decoding fails badly).
@@ -288,7 +305,10 @@ priv fn Transcriber.read(mut t: Transcriber, r: Recognizer, a: u64, b: u64) -> V
 
     let first_tongue = if dom is .Some(d) { d } else { likely }
     let (first, sure) = t.read_in(r, first_tongue, x.view_of(), map.view_of())
-    if dom.is_none() && sure > SURE {
+    let confident = if t.skip_turn_probe {
+        strong_language(odds.view_of()).is_some() && !first.is_empty() && sure > -0.55f32
+    } else { dom.is_none() && sure > SURE }
+    if confident {
         t.cur = first_tongue
         return first
     }
@@ -335,11 +355,7 @@ priv fn Transcriber.fill_holes(mut t: Transcriber, r: Recognizer, move ws: Vec<W
     out
 }
 
-/// Where the language changes inside [first, b): a pause of half a second with another language after it than
-/// before. Without one: `.None`.
-priv fn Transcriber.language_change(t: Transcriber, r: Recognizer, first: u64, b: u64) -> Option<u64> needs { Blas } {
-    if r.tongues.len() < 2 { return .None }
-    // Collect breath groups first so single-breath sentences pay zero TinyLID cost.
+priv fn Transcriber.breath_groups(t: Transcriber, first: u64, b: u64) -> Vec<(u64, u64)> {
     let groups: Vec<(u64, u64)> = []
     let i = first
     while i < b {
@@ -353,6 +369,25 @@ priv fn Transcriber.language_change(t: Transcriber, r: Recognizer, first: u64, b
         i = end
         while i < b && !t.voiced_at(i) { i += 1 }
     }
+    groups
+}
+
+/// Where the language changes inside [first, b): a pause of half a second with another language after it than
+/// before. Without one: `.None`.
+priv fn Transcriber.language_change(t: Transcriber, r: Recognizer, first: u64, b: u64) -> Option<u64> needs { Blas } {
+    if r.tongues.len() < 2 { return .None }
+    if !t.timeline.is_empty() {
+        let previous = r.tongues.len()
+        for span in t.timeline {
+            if span.end <= first || span.start >= b { continue }
+            if strong_language(span.odds.view_of()) is .Some(k) {
+                if previous < r.tongues.len() && previous != k && span.start > first { return .Some(span.start) }
+                previous = k
+            }
+        }
+        return .None
+    }
+    let groups = t.breath_groups(first, b)
     if groups.len() < 2 { return .None }
 
     let dom = t.dominant()
@@ -521,9 +556,8 @@ pub fn Transcriber.open_seconds(t: Transcriber) -> f64 {
 
 /// Transcribes a WAV file. Also returns its length in seconds. `first`: see `Transcriber.new`.
 pub fn transcribe_wav(r: Recognizer, vad: Vad, path: str, first: u64, beam: u64, fast: bool) -> (Vec<SegmentResult>, f64) needs { std.sys.Fs, std.tasks.Tasks, Blas } fails { ModelError } {
-    // Language switching depends on the preceding speech history.
-    if fast && r.tongues.len() == 1 {
-        return batch_wav(r, vad, path, beam)?
+    if fast {
+        return batch_wav(r, vad, path, first, beam)?
     }
     let t = Transcriber.new(first, beam)
     let out: Vec<SegmentResult> = []
@@ -606,10 +640,67 @@ priv fn quiet_cut(x: [f32]) -> u64 {
     best * FR
 }
 
-priv struct Piece { pcm: Vec<f32>, offset: u64 }
+priv struct SpeechSpan {
+    start: u64
+    end: u64
+    odds: Vec<f32>
+}
+
+priv fn matching_span(spans: [SpeechSpan], a: u64, b: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let longest = 0u64
+    for i in 0u64..spans.len() {
+        let left = std.num.max(a, spans[i].start)
+        let right = std.num.min(b, spans[i].end)
+        if right > left && right - left > longest {
+            longest = right - left
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+// TinyLID normalizes over all languages, including those outside the active set.
+priv fn strong_language(odds: [f32]) -> Option<u64> {
+    if odds.is_empty() { return .None }
+    let sum = 0.0f32
+    for p in odds { sum += p }
+    let k = largest(odds)
+    if sum > 0.01f32 && odds[k] >= 0.72f32 * sum { .Some(k) } else { .None }
+}
+
+priv struct Piece {
+    pcm: Vec<f32>
+    offset: u64
+    first: u64 = 0
+    plan: SpeechPlan = SpeechPlan {}
+}
+
+priv struct SpeechPlan {
+    frames: Vec<bool> = []
+    timeline: Vec<SpeechSpan> = []
+}
+
+priv fn plan_piece(p: Piece, r: Recognizer, vad: Vad, initial: u64) -> SpeechPlan needs { Blas } {
+    let t = Transcriber.new(initial, 1)
+    t.push(p.pcm.view_of())
+    t.finish()
+    let end = t.total()
+    t.hear(r.packs[r.tongues[initial].pack], vad, end)
+    let spans: Vec<SpeechSpan> = []
+    for group in t.breath_groups(0, end) {
+        let (x, _) = t.squeeze(group.0, group.1, true)
+        spans.push(SpeechSpan { start: group.0, end: group.1, odds: r.language_odds(x.view_of()) })
+    }
+    SpeechPlan { frames: std.mem.take(mut t.vf), timeline: spans }
+}
 
 priv fn decode_piece(p: Piece, r: Recognizer, vad: Vad, beam: u64) -> Vec<SegmentResult> needs { Blas } {
-    let t = Transcriber.new(0, beam)
+    let t = Transcriber.new(p.first, beam)
+    // A planned piece is sealed. Its frame flags cover the entire padded
+    // audio, so next() can reuse them without advancing the VAD again.
+    t.timeline = p.plan.timeline.clone()
+    t.vf = p.plan.frames.clone()
     // The entire piece is available. Avoid encoding each prefix to predict a turn.
     t.skip_turn_probe = true
     t.push(p.pcm.view_of())
@@ -634,6 +725,25 @@ pub struct Batch {
     buf: Vec<f32> = []
     pieces: Vec<Piece> = []
     pub offset: u64 = 0
+    pub previous: u64 = 0
+}
+
+pub fn Transcriber.current_language(t: Transcriber) -> u64 { t.cur }
+
+/// Pass context between pieces before the expensive decodes start. A weak
+/// first span inherits the preceding language only as a tie breaker.
+priv fn Batch.plan(mut b: Batch, r: Recognizer, vad: Vad) needs { std.tasks.Tasks, Blas } {
+    let initial = b.previous
+    let plans = std.tasks.par_map(b.pieces.view_of()) { p => plan_piece(p, r, vad, initial) }
+    for i in 0u64..plans.len() {
+        b.pieces[i].first = b.previous
+        for span in plans[i].timeline {
+            if strong_language(span.odds.view_of()) is .Some(k) {
+                b.previous = k
+            }
+        }
+        b.pieces[i].plan = plans[i].clone()
+    }
 }
 
 pub const BATCH_WINDOW: u64 = CAP * FR
@@ -665,18 +775,24 @@ pub fn Batch.decode(mut b: Batch, r: Recognizer, vad: Vad, beam: u64, pcm: [f32]
             break
         }
         if b.pieces.len() == 8 || (eof && b.buf.is_empty()) {
+            if r.tongues.len() > 1 { b.plan(r, vad) }
             let groups = std.tasks.par_map(b.pieces.view_of()) { p => decode_piece(p, r, vad, beam) }
-            for group in groups { for s in group { out.push(s.clone()) } }
+            for group in groups {
+                for s in group {
+                    if r.tongues.len() > 1 && r.index_of(s.language) is .Some(k) { b.previous = k }
+                    out.push(s.clone())
+                }
+            }
             b.pieces = []
         }
     }
     out
 }
 
-priv fn batch_wav(r: Recognizer, vad: Vad, path: str, beam: u64) -> (Vec<SegmentResult>, f64) needs { std.sys.Fs, std.tasks.Tasks, Blas } fails { ModelError } {
+priv fn batch_wav(r: Recognizer, vad: Vad, path: str, first: u64, beam: u64) -> (Vec<SegmentResult>, f64) needs { std.sys.Fs, std.tasks.Tasks, Blas } fails { ModelError } {
     let wav = WavReader.open(path)?
     defer { WavReader.close(move wav) }
-    let batch = Batch {}
+    let batch = Batch { previous: first }
     let out: Vec<SegmentResult> = []
     loop {
         let pcm = wav.next()?
@@ -710,4 +826,42 @@ test "batch pieces start after the live prefix and retain the exact final sample
     assert(b.pieces[0].offset == live + cut && b.pieces[1].offset == live + cut + 123)
     assert(b.pieces[1].pcm[rest - 1] == 0.75f32)
     assert(b.buf.is_empty() && b.offset == live + BATCH_WINDOW + 1)
+}
+
+test "mixed batches compare competing readings when language evidence is weak" {
+    assert(strong_language([]).is_none())
+    assert(strong_language([0.001f32, 0.0001f32]).is_none())
+    assert(strong_language([0.51f32, 0.46f32]).is_none())
+    assert(strong_language([0.04f32, 0.16f32]) is .Some(1))
+    assert(strong_language([0.75f32, 0.1f32, 0.15f32]) is .Some(0))
+}
+
+test "a mixed piece applies language evidence only to overlapping speech" {
+    let spans: Vec<SpeechSpan> = [
+        SpeechSpan { start: 5, end: 40, odds: [0.97f32, 0.01f32] },
+        SpeechSpan { start: 50, end: 90, odds: [0.01f32, 0.98f32] }
+    ]
+    assert(matching_span(spans.view_of(), 0, 5).is_none())
+    assert(matching_span(spans.view_of(), 40, 50).is_none())
+    assert(matching_span(spans.view_of(), 0, 55) is .Some(0))
+    assert(matching_span(spans.view_of(), 39, 88) is .Some(1))
+    assert(matching_span(spans.view_of(), 90, 100).is_none())
+}
+
+test "confident language changes split a piece only once across an uncertain pause" {
+    provide { Blas } {
+        let r = Recognizer.new(.None)
+        for code in ["nl", "en"] {
+            r.tongues.push(Tongue { code: code.clone(), pack: 0, lang: 0, bias: BiasTrie.empty() })
+        }
+        let t = Transcriber.new(0, 4)
+        t.timeline = [
+            SpeechSpan { start: 5, end: 40, odds: [0.97f32, 0.01f32] },
+            SpeechSpan { start: 50, end: 75, odds: [0.40f32, 0.55f32] },
+            SpeechSpan { start: 85, end: 140, odds: [0.01f32, 0.98f32] }
+        ]
+        assert(t.language_change(r, 5, 85).is_none())
+        assert(t.language_change(r, 5, 140) is .Some(85))
+        assert(t.language_change(r, 85, 140).is_none())
+    }
 }

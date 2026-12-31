@@ -89,3 +89,27 @@ Each import below used the same 50-sentence FLEURS file as the beam sweep, a fix
 | English | 14.972 s | 3.928 s | 10.75% | 10.47% |
 
 A separate simulation used 180 seconds of microphone audio and the first 90 seconds of the same speech on the system channel. After 25 seconds per channel went through the live decoder, the test marked both files complete. The remaining transcription took 4.93 s sequentially and 2.91 s with batching in Dutch, and 6.63 s and 2.90 s in English. Starting with both files complete to simulate recovery took 6.11 s and 3.01 s in Dutch, and 8.19 s and 2.09 s in English. These are single runs of the transcription loop, excluding note storage and enhancement. Both speaker labels and the original channel timelines were checked. This simulation measures a large backlog. A meeting already caught up at stop continues with the existing live decoder.
+
+## Dutch and English in the same recording
+
+Run these commands from the repository root on macOS with both model packs installed. The benchmark reuses the [Google FLEURS](https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd) samples (CC BY 4.0) from the single-language benchmark. It joins complete clips without adding silence, saves each WAV and reference timeline in `build/mixed`, and uses a temporary Recor home for imports.
+
+```sh
+bash scripts/metal/build.sh
+uv run scripts/bench-mixed.py --label current
+uv run scripts/bench-mixed.py --label current --holdout
+```
+
+Use `--binary /path/to/recor --label baseline` with both commands to compare another build. The test uses Auto, Mixed languages, Dutch and English, Metal, beam 4 and no AI enhancement. It times the whole import including note and audio storage. Each row uses separate clips. The uneven turns contain one to four sentences each.
+
+| Switching pattern | Audio | Sequential median | Parallel median | Sequential WER | Parallel WER |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Every sentence | 219.26 s | 12.101 s | 4.082 s | 9.20% | 10.18% |
+| Every four sentences | 230.32 s | 12.444 s | 5.114 s | 10.60% | 12.14% |
+| Uneven turns | 161.98 s | 10.575 s | 3.725 s | 10.74% | 9.46% |
+
+On the M1, both builds assigned the correct majority language to all 64 clips in each of three runs. This score uses overlap with the saved transcript lines. It can miss a wrong word or a late switch within a clip. WER uses the entire transcript and the same normalization as the single-language benchmark. Spliced read speech does not test simultaneous speakers, background noise or switches within a sentence.
+
+Across the three recordings, sequential decoding made 144 word edits in 1,421 reference words (10.13% WER). Parallel decoding made 152 (10.70%). A low-confidence or empty GPU result in a mixed batch gets a CPU retry before language comparison. Earlier tests without the retry occasionally selected the wrong language for a whole phrase.
+
+A two-channel simulation used the 219-second alternating recording on the microphone channel and its first 90 seconds on the system channel. After processing 25 seconds per channel live, remaining transcription took 13.42 s sequentially and 5.97 s in parallel. Starting with both files complete took 15.56 s and 5.09 s respectively. These are single runs excluding note and audio storage. Both languages appeared on both channels and the transcript was in time order.
