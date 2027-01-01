@@ -114,7 +114,7 @@ Notes are JSON files in `~/.config/recor/notes`, their audio M4A files in `~/.co
 
 ## Build from Source
 
-Requires macOS 15+ (Apple Silicon) and the [Blood](https://blood-lang.org/) compiler (`v0.0.26`).
+Requires macOS 15+ (Apple Silicon) and the [Blood](https://blood-lang.org/) compiler (`v0.0.29`).
 
 ```sh
 git clone https://github.com/neddes/recor.git

@@ -1,6 +1,6 @@
 # Optional Metal acceleration for Zipformer and Zapformer
 
-Run from the repository root on Apple Silicon with Blood 0.0.26 and Xcode command line tools.
+Run from the repository root on Apple Silicon with Blood 0.0.29 and Xcode command line tools.
 
 ```sh
 bash scripts/metal/build.sh

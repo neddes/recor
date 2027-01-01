@@ -1,6 +1,6 @@
 # Recor on headless Linux
 
-Run `./linux/build.sh` from the repository on Linux with Blood 0.0.26, Clang 16+ and OpenBLAS development libraries. It compiles `build/recor-linux` with the project's Blood TinyASR engine, notes, models and AI modules. The temporary Linux workspace replaces the Mac hotkey data type and links OpenBLAS for the same matrix operations. The Mac build is unchanged.
+Run `./linux/build.sh` from the repository on Linux with Blood 0.0.29, Clang 16+ and OpenBLAS development libraries. It compiles `build/recor-linux` with the project's Blood TinyASR engine, notes, models and AI modules. The temporary Linux workspace replaces the Mac hotkey data type and links OpenBLAS for the same matrix operations. The Mac build is unchanged.
 
 Install FFmpeg, curl, gzip and bash. Set `RECOR_FFMPEG` if FFmpeg is outside /usr/bin. Two OpenBLAS threads are a good starting point. Put the executable on PATH as recor.
 

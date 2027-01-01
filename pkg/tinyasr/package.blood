@@ -3,10 +3,18 @@ Package {
     version: "0.1.0"
     ffi: Ffi {
         symbols: ["cblas_sgemm", "rc_embed", "rc_stack", "rc_zap", "rc_release_cache"]
-        macos: Link {
-            c_sources: ["embed.m"]
-            c_flags: ["-fobjc-arc"]
-            frameworks: ["Accelerate", "Metal", "MetalPerformanceShaders", "Foundation"]
-        }
+        links: [
+            Link {
+                target: "linux"
+                c_sources: ["cpu.c"]
+                libs: ["openblas"]
+            }
+            Link {
+                target: "macos"
+                c_sources: ["embed.m"]
+                c_flags: ["-fobjc-arc"]
+                frameworks: ["Accelerate", "Metal", "MetalPerformanceShaders", "Foundation"]
+            }
+        ]
     }
 }

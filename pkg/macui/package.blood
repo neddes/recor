@@ -9,14 +9,11 @@ Package {
             "RegisterEventHotKey", "UnregisterEventHotKey",
             "calloc", "free", "memcpy", "strlen", "dlsym", "getpid", "arc4random"
         ]
-        macos: Link {
-            frameworks: [
-                "Cocoa",
-                "Carbon",
-                "QuartzCore",
-                "CoreGraphics",
-                "ImageIO"
-            ]
-        }
+        links: [
+            Link {
+                target: "macos"
+                frameworks: ["Cocoa", "Carbon", "QuartzCore", "CoreGraphics", "ImageIO"]
+            }
+        ]
     }
 }

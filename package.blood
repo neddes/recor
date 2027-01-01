@@ -16,19 +16,11 @@ Package {
             "RegisterEventHotKey", "UnregisterEventHotKey",
             "calloc", "free", "memcpy", "strlen", "dlsym", "getpid", "getppid", "arc4random"
         ]
-        macos: Link {
-            frameworks: [
-                "Cocoa",
-                "Carbon",
-                "QuartzCore",
-                "CoreGraphics",
-                "ScreenCaptureKit",
-                "CoreMedia",
-                "CoreAudio",
-                "AudioToolbox",
-                "AVFoundation",
-                "Accelerate"
-            ]
-        }
+        links: [
+            Link {
+                target: "macos"
+                frameworks: ["Cocoa", "Carbon", "QuartzCore", "CoreGraphics", "ScreenCaptureKit", "CoreMedia", "CoreAudio", "AudioToolbox", "AVFoundation", "Accelerate"]
+            }
+        ]
     }
 }
